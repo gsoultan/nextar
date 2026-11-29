@@ -26,8 +26,10 @@
 // Every proxy in front of the cluster votes, and so may a witness that runs
 // no database (in Argus, argus-control), which is what lets a two-node
 // cluster survive one node: two data nodes and a witness are three voters.
-// A voter's Ballot says whether it can reach the primary, and how far each
-// replica it can reach has got.
+// A voter's Ballot says whether it can reach the primary, how far each
+// replica it can reach has got, and when it was cast: a ballot older than
+// Config.BallotMaxAge does not count, so a voter that goes quiet stops
+// voting.
 //
 // # Terms
 //

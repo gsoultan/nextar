@@ -17,6 +17,11 @@ type Config struct {
 	// ClockSkew is allowed between the lease holder's clock and the
 	// decider's. Default 2s.
 	ClockSkew time.Duration
+	// BallotMaxAge is how old a ballot may be and still count. Default
+	// three times FailoverAfter: long enough for a voter that reports every
+	// few seconds to miss a round, short enough that a voter that stopped
+	// reporting stops counting before its last ballot could decide anything.
+	BallotMaxAge time.Duration
 	// FailbackLagBytes is how close the preferred member must have caught
 	// up before it is switched back to. Default 0: fully caught up.
 	FailbackLagBytes uint64
@@ -41,12 +46,15 @@ func (c Config) WithDefaults() Config {
 	if c.ClockSkew == 0 {
 		c.ClockSkew = DefaultClockSkew
 	}
+	if c.BallotMaxAge == 0 {
+		c.BallotMaxAge = 3 * c.FailoverAfter
+	}
 	return c
 }
 
 // Validate refuses settings that would make a decision unsafe.
 func (c Config) Validate() error {
-	if c.FailoverAfter < 0 || c.ClockSkew < 0 {
+	if c.FailoverAfter < 0 || c.ClockSkew < 0 || c.BallotMaxAge < 0 {
 		return errors.New("ha: durations must not be negative")
 	}
 	return nil

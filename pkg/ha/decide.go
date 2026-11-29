@@ -12,9 +12,11 @@ import (
 //
 // In order:
 //
-//  1. Only ballots from known voters in the current term count, one per
-//     voter (the last one given wins). Older terms are a voter that missed a
-//     failover; it is ignored rather than allowed to undo one.
+//  1. Only ballots from known voters in the current term, cast within
+//     BallotMaxAge, count, one per voter (the latest wins). Older terms are
+//     a voter that missed a failover; it is ignored rather than allowed to
+//     undo one. A stale ballot is a voter that went quiet; it counts as
+//     saying nothing.
 //  2. A majority of all voters must have failed to reach the primary, each
 //     for at least FailoverAfter. Fewer is a partial partition: the primary
 //     stays, because the voters that do see it may still be writing through it.
@@ -27,7 +29,7 @@ import (
 //     primaries.
 func Decide(c Cluster, ballots []Ballot, cfg Config, now time.Time) Decision {
 	cfg = cfg.WithDefaults()
-	current := latestPerVoter(c, ballots)
+	current := latestPerVoter(c, ballots, cfg, now)
 
 	down, fenced := 0, false
 	for _, b := range current {
@@ -67,17 +69,29 @@ func Decide(c Cluster, ballots []Ballot, cfg Config, now time.Time) Decision {
 	return d
 }
 
-// latestPerVoter keeps, for each known voter, its last ballot in the current
-// term.
-func latestPerVoter(c Cluster, ballots []Ballot) map[string]Ballot {
+// latestPerVoter keeps, for each known voter, its latest fresh ballot in the
+// current term. Among ballots cast at the same moment, the last given wins.
+func latestPerVoter(c Cluster, ballots []Ballot, cfg Config, now time.Time) map[string]Ballot {
 	out := make(map[string]Ballot, len(c.Voters))
 	for _, b := range ballots {
-		if b.Term != c.Term || !c.isVoter(b.Voter) {
+		if b.Term != c.Term || !c.isVoter(b.Voter) || !fresh(b, cfg, now) {
+			continue
+		}
+		if prev, ok := out[b.Voter]; ok && b.At.Before(prev.At) {
 			continue
 		}
 		out[b.Voter] = b
 	}
 	return out
+}
+
+// fresh reports whether b was cast recently enough to count. A ballot from
+// the future beyond the allowed clock skew is not trusted either.
+func fresh(b Ballot, cfg Config, now time.Time) bool {
+	if b.At.IsZero() {
+		return false
+	}
+	return now.Sub(b.At) <= cfg.BallotMaxAge && b.At.Sub(now) <= cfg.ClockSkew
 }
 
 // candidate picks the replica to promote, with the furthest position any

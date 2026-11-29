@@ -42,7 +42,9 @@ reason and the migration.
   stale voter cannot undo a failover, a lease with clock skew so a promotion never
   overlaps a primary that may still write, a lag limit so no replica is promoted
   silently losing writes, and failback as a switchover inside a quiet window.
-  It runs nothing itself; the consumer gathers ballots and acts on the decision.
+  Ballots carry the moment they were cast, and one older than `BallotMaxAge`
+  does not count, so a voter that stopped reporting cannot keep a stale "down"
+  in the tally. It runs nothing itself; the consumer gathers ballots and acts on the decision.
 
 - **`pooling.Core.TryAcquire`, an acquire that never waits and never dials.** It
   returns an idle connection if there is one and reports a miss otherwise. An

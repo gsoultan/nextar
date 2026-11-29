@@ -26,7 +26,7 @@ func DecideFailback(c Cluster, ballots []Ballot, cfg Config, quiet Window, now t
 	case pref.ID == c.Primary:
 		return Decision{Action: Stay, Reason: pref.ID + " is already the primary"}
 	}
-	current := latestPerVoter(c, ballots)
+	current := latestPerVoter(c, ballots, cfg, now)
 	if len(current) < len(c.Voters) {
 		return Decision{Action: Stay, Reason: fmt.Sprintf("only %d of %d voters have reported in term %d", len(current), len(c.Voters), c.Term)}
 	}

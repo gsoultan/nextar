@@ -17,7 +17,7 @@ func threeNodes() Cluster {
 }
 
 func lost(voter string, since time.Duration, replicas map[string]uint64) Ballot {
-	return Ballot{Voter: voter, Term: 7, DownSince: t0.Add(-since), Replicas: replicas}
+	return Ballot{Voter: voter, Term: 7, At: t0, DownSince: t0.Add(-since), Replicas: replicas}
 }
 
 func TestDecide(t *testing.T) {
@@ -31,14 +31,14 @@ func TestDecide(t *testing.T) {
 		candidate string
 	}{
 		{name: "everyone sees the primary", want: Stay, ballots: []Ballot{
-			{Voter: "proxy-1", Term: 7, PrimaryReachable: true},
-			{Voter: "proxy-2", Term: 7, PrimaryReachable: true},
+			{Voter: "proxy-1", Term: 7, At: t0, PrimaryReachable: true},
+			{Voter: "proxy-2", Term: 7, At: t0, PrimaryReachable: true},
 		}},
 		// One proxy cut off from the primary is a partial partition: the
 		// other may still be writing through it, so promoting would make two.
 		{name: "only one voter lost it", want: Stay, ballots: []Ballot{
 			lost("proxy-1", time.Minute, both),
-			{Voter: "proxy-2", Term: 7, PrimaryReachable: true},
+			{Voter: "proxy-2", Term: 7, At: t0, PrimaryReachable: true},
 		}},
 		// A majority, but not for long enough: a blip, not a failure.
 		{name: "majority but too briefly", want: Stay, ballots: []Ballot{
@@ -56,7 +56,7 @@ func TestDecide(t *testing.T) {
 		// current; its ballot must not count.
 		{name: "ballots from an older term are ignored", want: Stay, ballots: []Ballot{
 			lost("proxy-1", time.Minute, both),
-			{Voter: "proxy-2", Term: 6, DownSince: t0.Add(-time.Minute), Replicas: both},
+			{Voter: "proxy-2", Term: 6, At: t0, DownSince: t0.Add(-time.Minute), Replicas: both},
 		}},
 		{name: "a stranger's ballot is ignored", want: Stay, ballots: []Ballot{
 			lost("proxy-1", time.Minute, both), lost("intruder", time.Minute, both),
@@ -76,7 +76,7 @@ func TestDecide(t *testing.T) {
 		{name: "a confirmed fence does not wait for the lease", want: Promote, candidate: "db-02",
 			mutate: func(c *Cluster) { c.Lease.Until = t0.Add(5 * time.Second) },
 			ballots: []Ballot{lost("proxy-1", time.Minute, both),
-				{Voter: "witness", Term: 7, DownSince: t0.Add(-time.Minute), Replicas: both, Fenced: true}}},
+				{Voter: "witness", Term: 7, At: t0, DownSince: t0.Add(-time.Minute), Replicas: both, Fenced: true}}},
 		// Clock skew: a lease that ran out a second ago by the decider's
 		// clock may not have by the holder's.
 		{name: "a lease within the skew still waits", want: Wait, candidate: "db-02",
@@ -111,10 +111,48 @@ func TestDecideUsesEachVotersLatestBallot(t *testing.T) {
 	both := map[string]uint64{"db-02": 990}
 	d := Decide(c, []Ballot{
 		lost("proxy-1", time.Minute, both), lost("witness", time.Minute, both),
-		{Voter: "witness", Term: 7, PrimaryReachable: true},
+		{Voter: "witness", Term: 7, At: t0, PrimaryReachable: true},
 	}, Config{}, t0)
 	if d.Action != Stay {
 		t.Fatalf("got %s (%s); the witness sees the primary again, so only one voter is down", d.Action, d.Reason)
+	}
+}
+
+// A voter that stops reporting must stop counting. Before ballots carried
+// the moment they were cast, a proxy that lost the primary and then died
+// kept its last "down" ballot in the decider's hands forever, and with one
+// more voter briefly blipping that stale ballot made a majority.
+func TestDecideIgnoresStaleBallots(t *testing.T) {
+	c := threeNodes()
+	both := map[string]uint64{"db-02": 990}
+	cfg := Config{FailoverAfter: 10 * time.Second}
+	stale := lost("proxy-1", time.Hour, both)
+	stale.At = t0.Add(-time.Minute) // older than 3 x FailoverAfter
+	unstamped := lost("proxy-2", time.Hour, both)
+	unstamped.At = time.Time{}
+	future := lost("proxy-2", time.Hour, both)
+	future.At = t0.Add(time.Minute) // beyond the clock skew
+	for name, b := range map[string]Ballot{"stale": stale, "unstamped": unstamped, "from the future": future} {
+		if d := Decide(c, []Ballot{b, lost("witness", time.Minute, both)}, cfg, t0); d.Action != Stay {
+			t.Fatalf("%s ballot counted: got %s (%s)", name, d.Action, d.Reason)
+		}
+	}
+	if d := Decide(c, []Ballot{lost("proxy-1", time.Minute, both), lost("witness", time.Minute, both)}, cfg, t0); d.Action != Promote {
+		t.Fatalf("two fresh ballots: got %s (%s)", d.Action, d.Reason)
+	}
+}
+
+// Between two ballots from one voter, the later cast wins whatever order
+// they arrive in: a delayed "down" must not undo a newer "reachable".
+func TestDecideLatestByCastTime(t *testing.T) {
+	c := threeNodes()
+	both := map[string]uint64{"db-02": 990}
+	late := lost("witness", time.Minute, both)
+	late.At = t0.Add(-5 * time.Second)
+	d := Decide(c, []Ballot{lost("proxy-1", time.Minute, both),
+		{Voter: "witness", Term: 7, At: t0, PrimaryReachable: true}, late}, Config{}, t0)
+	if d.Action != Stay {
+		t.Fatalf("got %s (%s); the witness's newest ballot sees the primary", d.Action, d.Reason)
 	}
 }
 

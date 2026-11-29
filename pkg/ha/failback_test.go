@@ -13,10 +13,16 @@ func TestDecideFailback(t *testing.T) {
 		return c
 	}
 	seesAll := func(voter string, prefLSN uint64) Ballot {
-		return Ballot{Voter: voter, Term: 8, PrimaryReachable: true, Replicas: map[string]uint64{"db-01": prefLSN, "db-03": 5000}}
+		return Ballot{Voter: voter, Term: 8, At: t0, PrimaryReachable: true, Replicas: map[string]uint64{"db-01": prefLSN, "db-03": 5000}}
 	}
 	all := func(lsn uint64) []Ballot {
 		return []Ballot{seesAll("proxy-1", lsn), seesAll("proxy-2", lsn), seesAll("witness", lsn)}
+	}
+	stamped := func(bs []Ballot, at time.Time) []Ballot {
+		for i := range bs {
+			bs[i].At = at
+		}
+		return bs
 	}
 	cases := []struct {
 		name    string
@@ -27,12 +33,12 @@ func TestDecideFailback(t *testing.T) {
 	}{
 		{name: "caught up in quiet hours switches back", c: afterFailover(), ballots: all(5000), at: t0, want: Switchover},
 		{name: "still behind waits", c: afterFailover(), ballots: all(4000), at: t0, want: Stay},
-		{name: "outside quiet hours waits", c: afterFailover(), ballots: all(5000), at: t0.Add(6 * time.Hour), want: Stay},
+		{name: "outside quiet hours waits", c: afterFailover(), ballots: stamped(all(5000), t0.Add(6*time.Hour)), at: t0.Add(6 * time.Hour), want: Stay},
 		// Switching back while one proxy cannot reach the preferred node
 		// would send its clients to a primary it cannot see.
 		{name: "a voter that cannot reach it waits", c: afterFailover(),
 			ballots: []Ballot{seesAll("proxy-1", 5000), seesAll("proxy-2", 5000),
-				{Voter: "witness", Term: 8, PrimaryReachable: true, Replicas: map[string]uint64{"db-03": 5000}}},
+				{Voter: "witness", Term: 8, At: t0, PrimaryReachable: true, Replicas: map[string]uint64{"db-03": 5000}}},
 			at: t0, want: Stay},
 		{name: "a voter that has not reported waits", c: afterFailover(), ballots: all(5000)[:2], at: t0, want: Stay},
 		{name: "already on the preferred node", c: threeNodes(), ballots: all(5000), at: t0, want: Stay},

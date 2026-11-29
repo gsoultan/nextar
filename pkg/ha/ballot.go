@@ -8,6 +8,10 @@ type Ballot struct {
 	Voter string
 	// Term is the term the voter believes is current.
 	Term uint64
+	// At is when the voter cast it. A ballot older than Config.BallotMaxAge,
+	// or one that does not say when it was cast, is not counted: a voter
+	// that has gone quiet must not keep voting with what it saw last.
+	At time.Time
 	// PrimaryReachable is whether the voter could reach the current
 	// primary on its last attempt.
 	PrimaryReachable bool

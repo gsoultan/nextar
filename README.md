@@ -993,6 +993,10 @@ The rules, each covered by a table test:
   still sees it) never promotes.
 - **Terms.** Ballots from an older term are ignored, so a voter that missed a
   failover cannot vote the old primary back.
+- **Fresh ballots only.** Each `Ballot` says when it was cast (`At`). One older
+  than `BallotMaxAge` (default three times `FailoverAfter`), unstamped, or from
+  further in the future than `ClockSkew` is not counted: a voter that goes quiet
+  stops voting with what it saw last. Between two from one voter, the later cast wins.
 - **Leases and fencing.** A primary holds a lease renewed by a majority. A replica
   is promoted only once that lease has run out (plus `ClockSkew`) or a voter has
   confirmed the old primary fenced: never two primaries that both believe they may write.
