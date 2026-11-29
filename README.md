@@ -965,6 +965,40 @@ for {
 }
 ```
 
+## 🗳️ Failover decisions (`pkg/ha`)
+
+`pkg/ha` decides failover and failback for a replicated cluster, and nothing else.
+It opens no connection, runs no goroutine and keeps no state: the caller gathers
+what each voter sees and acts on the `Decision` that comes back. Every proxy in
+front of the cluster is a voter; a witness that runs no database (a control plane)
+can be one too, which is what lets two data nodes survive losing one.
+
+```go
+d := ha.Decide(cluster, ballots, ha.Config{FailoverAfter: 10 * time.Second, MaxLagBytes: 16 << 20}, time.Now())
+switch d.Action {
+case ha.Promote:  // fence d.Fence, then promote d.Candidate in term d.Term
+case ha.Wait:     // the old primary may still hold its lease: decide again shortly
+case ha.Refuse:   // a person must choose; d.Reason says why (e.g. every replica too far behind)
+}
+```
+
+The rules, each covered by a table test:
+
+- **Quorum of all voters**, not of the ballots that arrived: a voter that says
+  nothing counts against. A partial partition (one proxy lost the primary, another
+  still sees it) never promotes.
+- **Terms.** Ballots from an older term are ignored, so a voter that missed a
+  failover cannot vote the old primary back.
+- **Leases and fencing.** A primary holds a lease renewed by a majority. A replica
+  is promoted only once that lease has run out (plus `ClockSkew`) or a voter has
+  confirmed the old primary fenced: never two primaries that both believe they may write.
+- **No silent data loss.** The candidate is the most advanced promotable replica
+  (ties by `Priority`, then ID, so every decider picks the same one); one further
+  than `MaxLagBytes` behind the primary's last known position is refused.
+- **Failback is a switchover**, decided by `DecideFailback` only when the preferred
+  member is reachable by every voter, caught up to within `FailbackLagBytes`, and
+  inside a quiet `Window`.
+
 ## 📊 Observability
 
 Gpool exports no metrics and starts no HTTP server. Poll `Pool.Stat()` — it is lock-free — and feed

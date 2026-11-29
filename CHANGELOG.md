@@ -28,6 +28,13 @@ reason and the migration.
 
 ### Added
 
+- **`pkg/ha`: failover and failback decisions.** A dependency-free, stateless
+  decider: quorum over all voters (proxies and an optional witness), terms so a
+  stale voter cannot undo a failover, a lease with clock skew so a promotion never
+  overlaps a primary that may still write, a lag limit so no replica is promoted
+  silently losing writes, and failback as a switchover inside a quiet window.
+  It runs nothing itself; the consumer gathers ballots and acts on the decision.
+
 - **`pooling.Core.TryAcquire`, an acquire that never waits and never dials.** It
   returns an idle connection if there is one and reports a miss otherwise. An
   event loop cannot call `Acquire`, which may block for `AcquireTimeout` or dial;
