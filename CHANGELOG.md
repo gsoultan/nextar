@@ -28,6 +28,15 @@ reason and the migration.
 
 ### Added
 
+- **`pkg/pgproxy`: the PostgreSQL pooler as a library.** The proxy that was
+  `examples/gpoolproxy`'s `package main` is now an importable package, so a
+  program can embed it rather than copy it: `pgproxy.New(Config)`, `Listen`,
+  `Serve`, `Close`, and `Stat`, `Clients` and the new `Waiting` (sessions queued
+  for a server connection) for monitoring. `HashPassword` makes a userlist
+  verifier. Error messages now begin `pgproxy:`. It stays stdlib-only, now
+  checked by import rather than by the example's go.mod.
+  `examples/gpoolproxy` is reduced to its flags and signals.
+
 - **`pkg/ha`: failover and failback decisions.** A dependency-free, stateless
   decider: quorum over all voters (proxies and an optional witness), terms so a
   stale voter cannot undo a failover, a lease with clock skew so a promotion never

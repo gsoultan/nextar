@@ -717,9 +717,13 @@ own* connections; it cannot see the other applications. Forty services holding
 twenty-five connections each still open a thousand, and no amount of library
 design fixes that — bounding connections across processes needs a process.
 
-`examples/gpoolproxy` is that process, built on the same `pkg/pooling` engine
-every vendor runs on: a PostgreSQL wire-protocol pooler whose vendor half is five
-methods. It is an example rather than a product, and its tests prove the
+`pkg/pgproxy` is that pooler, as a library, built on the same `pkg/pooling`
+engine every vendor runs on: a PostgreSQL wire-protocol pooler whose vendor half
+is five methods. It has no flags, config file or logging; a program builds a
+`pgproxy.Config`, calls `pgproxy.New`, `Listen` and `Serve`, and reads `Stat`,
+`Clients` and `Waiting` for its own monitoring. It imports nothing outside the
+standard library and this module (`TestImportsOnlyTheStandardLibraryAndThisModule`).
+`examples/gpoolproxy` is the smallest program around it, and its tests prove the
 property:
 
 ```
@@ -748,7 +752,7 @@ until one is not enough, and past a hundred it is cheaper and faster, because
 then it can use a second core. Both spend most of their CPU in the same six
 socket calls per query, which is why neither is several times cheaper than the
 other. See `examples/gpoolproxy/README.md` for the method, the design, and the
-caveats.
+caveats; the tests and benchmarks live with the code in `pkg/pgproxy`.
 
 ## 🐬 MySQL and MariaDB
 

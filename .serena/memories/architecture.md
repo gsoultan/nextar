@@ -33,9 +33,11 @@ unimportable and is the reason the tree was restructured.
   (11 modules against 47). The second CDC vendor, and therefore the thing that
   proved `pkg/gpool/cdc` was not PostgreSQL-shaped. See `mem:cdc_mysql`.
 - `integration/` — real-server tests. `benchmarks/` — comparative benchmarks.
-- `examples/gpoolproxy` — own module, a PostgreSQL pooler on `pkg/pooling`. The
-  one thing a library cannot do is bound connections across applications; that
-  needs a process. Also the generality proof for the engine — it drives `Core`
+- `pkg/pgproxy` — a PostgreSQL pooler as a library, on `pkg/pooling`,
+  stdlib-only (checked by import). The one thing an in-process pool cannot do
+  is bound connections across applications; that needs a process, which the
+  consumer owns. `examples/gpoolproxy` (own module) is the flags-and-signals
+  command around it. Also the generality proof for the engine — it drives `Core`
   with a socket rather than a database driver. See `mem:proxy`.
 
 ## Conventions

@@ -27,6 +27,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gsoultan/nextar/pkg/pgproxy"
 	"github.com/gsoultan/nextar/pkg/pooling"
 )
 
@@ -60,7 +61,7 @@ func run(args []string) error {
 		return err
 	}
 
-	proxy, err := NewProxy(config)
+	proxy, err := pgproxy.New(config)
 	if err != nil {
 		return err
 	}
@@ -82,18 +83,18 @@ func run(args []string) error {
 	return proxy.Serve()
 }
 
-func parseFlags(args []string) (Config, error) {
+func parseFlags(args []string) (pgproxy.Config, error) {
 	flags := flag.NewFlagSet("gpoolproxy", flag.ContinueOnError)
 
-	var config Config
+	var config pgproxy.Config
 	var maxConns, minConns int
 	var lifetime, idle time.Duration
 
-	flags.StringVar(&config.Listen, "listen", defaultListen, "address to accept clients on")
+	flags.StringVar(&config.Listen, "listen", pgproxy.DefaultListen, "address to accept clients on")
 	flags.StringVar(&config.Userlist, "userlist", "", "path to the client credentials file")
 	flags.IntVar(&maxConns, "max-conns", 0, "server connections to pool (default: max(4, GOMAXPROCS))")
 	flags.IntVar(&minConns, "min-conns", 0, "server connections to keep warm")
-	flags.IntVar(&config.MaxClients, "max-clients", defaultMaxClients, "concurrent client sessions to accept")
+	flags.IntVar(&config.MaxClients, "max-clients", pgproxy.DefaultMaxClients, "concurrent client sessions to accept")
 	flags.IntVar(&config.MaxReplicationClients, "max-replication", 0, "replication clients to pass through, each on its own server connection (default: refused)")
 	flags.DurationVar(&lifetime, "max-conn-lifetime", 0, "retire a server connection after this long")
 	flags.DurationVar(&idle, "max-conn-idle", 0, "close a server connection idle this long")
@@ -116,12 +117,12 @@ flags:
 	}
 
 	if err := flags.Parse(args); err != nil {
-		return Config{}, err
+		return pgproxy.Config{}, err
 	}
 
 	config.Upstream = os.Getenv("GPOOLPROXY_UPSTREAM")
 	if config.Upstream == "" {
-		return Config{}, errors.New("set GPOOLPROXY_UPSTREAM to the PostgreSQL connection string to pool")
+		return pgproxy.Config{}, errors.New("set GPOOLPROXY_UPSTREAM to the PostgreSQL connection string to pool")
 	}
 	config.Pool = pooling.Config{
 		MaxConns:        int32(maxConns),
@@ -149,7 +150,7 @@ func hash() error {
 		return errors.New("empty password")
 	}
 
-	credential, err := deriveVerifier(password, defaultSCRAMIterations)
+	credential, err := pgproxy.HashPassword(password)
 	if err != nil {
 		return err
 	}
