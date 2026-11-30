@@ -717,9 +717,13 @@ own* connections; it cannot see the other applications. Forty services holding
 twenty-five connections each still open a thousand, and no amount of library
 design fixes that — bounding connections across processes needs a process.
 
-`examples/gpoolproxy` is that process, built on the same `pkg/pooling` engine
-every vendor runs on: a PostgreSQL wire-protocol pooler whose vendor half is five
-methods. It is an example rather than a product, and its tests prove the
+`pkg/pgproxy` is that pooler, as a library, built on the same `pkg/pooling`
+engine every vendor runs on: a PostgreSQL wire-protocol pooler whose vendor half
+is five methods. It has no flags, config file or logging; a program builds a
+`pgproxy.Config`, calls `pgproxy.New`, `Listen` and `Serve`, and reads `Stat`,
+`Clients` and `Waiting` for its own monitoring. It imports nothing outside the
+standard library and this module (`TestImportsOnlyTheStandardLibraryAndThisModule`).
+`examples/gpoolproxy` is the smallest program around it, and its tests prove the
 property:
 
 ```
@@ -748,7 +752,7 @@ until one is not enough, and past a hundred it is cheaper and faster, because
 then it can use a second core. Both spend most of their CPU in the same six
 socket calls per query, which is why neither is several times cheaper than the
 other. See `examples/gpoolproxy/README.md` for the method, the design, and the
-caveats.
+caveats; the tests and benchmarks live with the code in `pkg/pgproxy`.
 
 ## 🐬 MySQL and MariaDB
 
@@ -964,6 +968,44 @@ for {
     handle(notification.Channel, notification.Payload)
 }
 ```
+
+## 🗳️ Failover decisions (`pkg/ha`)
+
+`pkg/ha` decides failover and failback for a replicated cluster, and nothing else.
+It opens no connection, runs no goroutine and keeps no state: the caller gathers
+what each voter sees and acts on the `Decision` that comes back. Every proxy in
+front of the cluster is a voter; a witness that runs no database (a control plane)
+can be one too, which is what lets two data nodes survive losing one.
+
+```go
+d := ha.Decide(cluster, ballots, ha.Config{FailoverAfter: 10 * time.Second, MaxLagBytes: 16 << 20}, time.Now())
+switch d.Action {
+case ha.Promote:  // fence d.Fence, then promote d.Candidate in term d.Term
+case ha.Wait:     // the old primary may still hold its lease: decide again shortly
+case ha.Refuse:   // a person must choose; d.Reason says why (e.g. every replica too far behind)
+}
+```
+
+The rules, each covered by a table test:
+
+- **Quorum of all voters**, not of the ballots that arrived: a voter that says
+  nothing counts against. A partial partition (one proxy lost the primary, another
+  still sees it) never promotes.
+- **Terms.** Ballots from an older term are ignored, so a voter that missed a
+  failover cannot vote the old primary back.
+- **Fresh ballots only.** Each `Ballot` says when it was cast (`At`). One older
+  than `BallotMaxAge` (default three times `FailoverAfter`), unstamped, or from
+  further in the future than `ClockSkew` is not counted: a voter that goes quiet
+  stops voting with what it saw last. Between two from one voter, the later cast wins.
+- **Leases and fencing.** A primary holds a lease renewed by a majority. A replica
+  is promoted only once that lease has run out (plus `ClockSkew`) or a voter has
+  confirmed the old primary fenced: never two primaries that both believe they may write.
+- **No silent data loss.** The candidate is the most advanced promotable replica
+  (ties by `Priority`, then ID, so every decider picks the same one); one further
+  than `MaxLagBytes` behind the primary's last known position is refused.
+- **Failback is a switchover**, decided by `DecideFailback` only when the preferred
+  member is reachable by every voter, caught up to within `FailbackLagBytes`, and
+  inside a quiet `Window`.
 
 ## 📊 Observability
 

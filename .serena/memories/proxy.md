@@ -1,13 +1,16 @@
-# gpoolproxy — cross-application pooling
+# pgproxy — cross-application pooling
 
-`examples/gpoolproxy`, its own module. The one thing a library provably cannot
+`pkg/pgproxy`, a package of the core module; `examples/gpoolproxy` is only its
+command (flags, signals, `hash`). The one thing a library provably cannot
 do: bound connections *across* applications. An in-process pool cannot see the
 other thirty-nine services, so forty holding twenty-five each still open a
 thousand. Closing that needs a process.
 
-Not part of the library and never downloaded by a consumer of
-`github.com/gsoultan/nextar`. That is what keeps "gpool is a library only" true
-while still answering the question.
+It is a library type, like `net/http.Server`: no flags, config file, logging
+or process-wide state, so "gpool is a library only" still holds. The process
+is the consumer's (Argus runs it as argus-dbproxy). It imports nothing outside
+the standard library and this module, caduceus included: what it imports is
+what a database-side binary ships.
 
 ## It is the generality proof for pkg/pooling
 

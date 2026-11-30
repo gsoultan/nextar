@@ -9,8 +9,11 @@ each still open a thousand, and no in-process pool can see the other
 thirty-nine. That is the gap a sidecar pooler fills, and this is what filling it
 with gpool looks like.
 
-It is an example, not a product. Read it to see how the pooling engine is used;
-run it to reproduce the numbers below.
+This directory is the command: flags, signals and `hash`. The pooler itself is
+the library package [`pkg/pgproxy`](../../pkg/pgproxy), where the files named
+below (`driver.go`, `proxy.go`, …) and the tests and benchmarks live, so a
+program can embed the same pooler rather than copy it. Run this to reproduce
+the numbers below.
 
 ## What it demonstrates
 

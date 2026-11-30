@@ -26,7 +26,27 @@ reason and the migration.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-11-30
+
 ### Added
+
+- **`pkg/pgproxy`: the PostgreSQL pooler as a library.** The proxy that was
+  `examples/gpoolproxy`'s `package main` is now an importable package, so a
+  program can embed it rather than copy it: `pgproxy.New(Config)`, `Listen`,
+  `Serve`, `Close`, and `Stat`, `Clients` and the new `Waiting` (sessions queued
+  for a server connection) for monitoring. `HashPassword` makes a userlist
+  verifier. Error messages now begin `pgproxy:`. It stays stdlib-only, now
+  checked by import rather than by the example's go.mod.
+  `examples/gpoolproxy` is reduced to its flags and signals.
+
+- **`pkg/ha`: failover and failback decisions.** A dependency-free, stateless
+  decider: quorum over all voters (proxies and an optional witness), terms so a
+  stale voter cannot undo a failover, a lease with clock skew so a promotion never
+  overlaps a primary that may still write, a lag limit so no replica is promoted
+  silently losing writes, and failback as a switchover inside a quiet window.
+  Ballots carry the moment they were cast, and one older than `BallotMaxAge`
+  does not count, so a voter that stopped reporting cannot keep a stale "down"
+  in the tally. It runs nothing itself; the consumer gathers ballots and acts on the decision.
 
 - **`pooling.Core.TryAcquire`, an acquire that never waits and never dials.** It
   returns an idle connection if there is one and reports a miss otherwise. An
@@ -886,7 +906,8 @@ test whose comment records the original failure mode.
 - PostgreSQL is the only vendor. The abstraction has not yet been proven against a
   second one.
 
-[Unreleased]: https://github.com/gsoultan/nextar/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/gsoultan/nextar/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/gsoultan/nextar/compare/v1.1.1...v1.2.0
 [1.1.0]: https://github.com/gsoultan/nextar/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/gsoultan/nextar/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/gsoultan/nextar/compare/v0.5.0...v1.0.0
