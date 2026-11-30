@@ -26,6 +26,8 @@ reason and the migration.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-11-30
+
 ### Added
 
 - **`pkg/pgproxy`: the PostgreSQL pooler as a library.** The proxy that was
@@ -904,7 +906,8 @@ test whose comment records the original failure mode.
 - PostgreSQL is the only vendor. The abstraction has not yet been proven against a
   second one.
 
-[Unreleased]: https://github.com/gsoultan/nextar/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/gsoultan/nextar/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/gsoultan/nextar/compare/v1.1.1...v1.2.0
 [1.1.0]: https://github.com/gsoultan/nextar/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/gsoultan/nextar/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/gsoultan/nextar/compare/v0.5.0...v1.0.0
