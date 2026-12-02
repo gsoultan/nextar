@@ -4,6 +4,7 @@ package pgproxy
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 
 	"github.com/gsoultan/nextar/pkg/pooling"
@@ -32,20 +33,94 @@ type pool struct {
 	sessions atomic.Int32
 	retired  atomic.Bool
 	closed   atomic.Bool
+
+	// clients is a ClientLogin route's pools, one per user, made as each user
+	// first signs in. Such a route has no connections of its own: core and
+	// driver are nil, and it is the pool for no session. mu guards clients
+	// and orders their creation against retire.
+	mu      sync.Mutex
+	clients map[string]*pool
 }
 
 // newPool parses the route's upstream and opens its engine. Nothing is dialed.
 func newPool(p *Proxy, route Route) (*pool, error) {
+	if route.ClientLogin {
+		// Parsed now all the same, so a bad connection string stops the
+		// proxy from starting rather than failing the first login.
+		if _, err := parseTarget(route.Upstream); err != nil {
+			return nil, err
+		}
+		return &pool{proxy: p, route: route, clients: make(map[string]*pool)}, nil
+	}
 	upstream, err := parseUpstream(route.Upstream)
 	if err != nil {
 		return nil, err
 	}
-	driver := &backendDriver{upstream: upstream, maxPrepared: p.config.MaxPreparedStatements, socks: p.socks}
+	return openPool(p, route, &backendDriver{upstream: upstream})
+}
+
+// openPool opens the engine for a route's connections.
+func openPool(p *Proxy, route Route, driver *backendDriver) (*pool, error) {
+	driver.maxPrepared, driver.socks = p.config.MaxPreparedStatements, p.socks
 	core, err := pooling.New(driver, route.Pool)
 	if err != nil {
 		return nil, err
 	}
 	return &pool{proxy: p, route: route, core: core, driver: driver}, nil
+}
+
+// forClient is the pool of a ClientLogin route that signs in as user, made on
+// first use. keys are the ones the user has just proved, and replace older
+// ones, so a role whose password changed signs in with the new password's from
+// its next dial. retired means the route was retired, and the caller looks
+// again; nil without it means there is no pool to give.
+func (pl *pool) forClient(user string, keys *scramKeys) (client *pool, retired bool) {
+	pl.mu.Lock()
+	defer pl.mu.Unlock()
+	if pl.retired.Load() {
+		return nil, true
+	}
+	if keys == nil {
+		return nil, false
+	}
+	if client := pl.clients[user]; client != nil {
+		client.driver.keys.Store(keys)
+		return client, false
+	}
+
+	// The route's upstream was parsed when the route was made, so this does
+	// not fail on a bad connection string; the engine refuses only a config
+	// that was already validated.
+	upstream, err := parseTarget(pl.route.Upstream)
+	if err != nil {
+		return nil, false
+	}
+	driver := &backendDriver{upstream: upstream, user: user}
+	driver.keys.Store(keys)
+	route := pl.route
+	route.User = user
+	client, err = openPool(pl.proxy, route, driver)
+	if err != nil {
+		return nil, false
+	}
+	pl.proxy.track(client)
+	pl.clients[user] = client
+	return client, false
+}
+
+// members is the pools that hold this route's connections: itself, or a
+// ClientLogin route's pool for each user.
+func (pl *pool) members() []*pool {
+	if pl.core != nil {
+		return []*pool{pl}
+	}
+	pl.mu.Lock()
+	defer pl.mu.Unlock()
+	out := make([]*pool, 0, len(pl.clients))
+	for _, client := range pl.clients {
+		out = append(out, client)
+	}
+	return out
 }
 
 // enter counts a session in. It reports false if the pool was retired before the
@@ -69,7 +144,16 @@ func (pl *pool) leave() {
 // retire takes the pool out of routing. It closes now if nobody is on it, and
 // otherwise when the last session leaves.
 func (pl *pool) retire() {
+	pl.mu.Lock()
 	pl.retired.Store(true)
+	clients := make([]*pool, 0, len(pl.clients))
+	for _, client := range pl.clients {
+		clients = append(clients, client)
+	}
+	pl.mu.Unlock()
+	for _, client := range clients {
+		client.retire()
+	}
 	if pl.sessions.Load() == 0 {
 		pl.proxy.background(pl.close)
 	}
@@ -80,7 +164,9 @@ func (pl *pool) close() {
 	if pl.closed.Swap(true) {
 		return
 	}
-	pl.core.Close()
+	if pl.core != nil {
+		pl.core.Close()
+	}
 	pl.proxy.forget(pl)
 }
 
@@ -198,7 +284,7 @@ func (pl *pool) parameters() map[string]string {
 // and a server that is unreachable now may not be later. Whoever finds the set
 // still empty asks again.
 func (pl *pool) warm(ctx context.Context) {
-	if pl.parameters() != nil {
+	if pl.core == nil || pl.parameters() != nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, warmTimeout)

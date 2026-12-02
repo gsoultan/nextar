@@ -37,6 +37,10 @@ type upstream struct {
 	password string
 	database string
 
+	// keys signs in with a client's own SCRAM keys instead of password. It is
+	// set only on the copy asClient makes.
+	keys *scramKeys
+
 	// settings are sent to the server in the startup packet, in a fixed order so
 	// that two connections never differ by map iteration.
 	settings [][2]string
@@ -58,6 +62,31 @@ var connectionKeys = map[string]bool{
 }
 
 func parseUpstream(text string) (*upstream, error) {
+	u, err := parseTarget(text)
+	if err != nil {
+		return nil, err
+	}
+	if u.user == "" {
+		return nil, errors.New("pgproxy: Upstream names no user")
+	}
+	return u, nil
+}
+
+// asClient is the same server signed in to as a client, with the keys it
+// proved when it signed in to the proxy. The password is dropped, so nothing
+// but SCRAM can be answered with it.
+func (u *upstream) asClient(user string, keys *scramKeys) *upstream {
+	c := *u
+	c.user, c.password, c.keys = user, "", keys
+	if u.database == "" {
+		c.database = user
+	}
+	return &c
+}
+
+// parseTarget reads a connection string whose user may be left out, as a
+// ClientLogin route's is: every connection signs in as its client instead.
+func parseTarget(text string) (*upstream, error) {
 	parsed, err := url.Parse(text)
 	if err != nil || (parsed.Scheme != "postgres" && parsed.Scheme != "postgresql") {
 		return nil, errUpstreamURL
@@ -68,9 +97,6 @@ func parseUpstream(text string) (*upstream, error) {
 		host:     firstOf(query.Get("host"), parsed.Hostname(), "localhost"),
 		user:     firstOf(query.Get("user"), parsed.User.Username()),
 		database: firstOf(query.Get("dbname"), strings.TrimPrefix(parsed.Path, "/")),
-	}
-	if u.user == "" {
-		return nil, errors.New("pgproxy: Upstream names no user")
 	}
 	if u.database == "" {
 		u.database = u.user

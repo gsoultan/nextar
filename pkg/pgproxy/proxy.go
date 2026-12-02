@@ -63,6 +63,10 @@ type Proxy struct {
 	routing atomic.Pointer[routing]
 	users   atomic.Pointer[userlist]
 
+	// lookup asks PostgreSQL for the credentials of a client the userlist does
+	// not name. Nil without AuthLookup.
+	lookup atomic.Pointer[lookup]
+
 	// reloading serialises Reload. live is every pool not yet closed, routed
 	// or retired, so that Close can find the ones a session still holds.
 	reloading sync.Mutex
@@ -128,6 +132,10 @@ func New(config Config) (*Proxy, error) {
 	if err != nil {
 		return nil, err
 	}
+	asker, err := newAuthLookup(config)
+	if err != nil {
+		return nil, err
+	}
 	decoy, err := deriveVerifier(randomSecret(), defaultSCRAMIterations)
 	if err != nil {
 		return nil, err
@@ -151,6 +159,7 @@ func New(config Config) (*Proxy, error) {
 		stop:     stop,
 	}
 	p.users.Store(&users)
+	p.lookup.Store(asker)
 
 	// Each upstream is parsed here, so that a bad connection string stops the
 	// proxy from starting instead of failing every dial.
@@ -179,7 +188,7 @@ func (p *Proxy) route(routes []Route, current *routing) (*routing, []*pool, erro
 		if err != nil {
 			for _, opened := range table.pools {
 				if !kept[opened] {
-					opened.core.Close()
+					opened.close()
 				}
 			}
 			return nil, nil, err
@@ -187,11 +196,9 @@ func (p *Proxy) route(routes []Route, current *routing) (*routing, []*pool, erro
 		table.add(r.key(), pl)
 	}
 
-	p.mu.Lock()
 	for _, pl := range table.pools {
-		p.live[pl] = struct{}{}
+		p.track(pl)
 	}
-	p.mu.Unlock()
 
 	var dropped []*pool
 	if current != nil {
@@ -202,6 +209,13 @@ func (p *Proxy) route(routes []Route, current *routing) (*routing, []*pool, erro
 		}
 	}
 	return table, dropped, nil
+}
+
+// track adds a pool to the set Close shuts.
+func (p *Proxy) track(pl *pool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.live[pl] = struct{}{}
 }
 
 // forget removes a closed pool from the set Close shuts.
@@ -225,9 +239,13 @@ func (p *Proxy) Reload(next Config) error {
 		return err
 	}
 	if !p.config.sameListeners(next) {
-		return errors.New("pgproxy: Reload changes the routes and the userlist only; restart to change anything else")
+		return errors.New("pgproxy: Reload changes the routes and the client credentials only; restart to change anything else")
 	}
 	users, err := loadUserlist(next.Userlist)
+	if err != nil {
+		return err
+	}
+	asker, err := newAuthLookup(next)
 	if err != nil {
 		return err
 	}
@@ -243,7 +261,11 @@ func (p *Proxy) Reload(next Config) error {
 	}
 	p.routing.Store(table)
 	p.users.Store(&users)
-	p.config.Upstream, p.config.Routes, p.config.Pool, p.config.Userlist = next.Upstream, next.Routes, next.Pool, next.Userlist
+	if old := p.lookup.Swap(asker); old != nil {
+		old.close()
+	}
+	p.config.Upstream, p.config.Routes, p.config.Pool = next.Upstream, next.Routes, next.Pool
+	p.config.Userlist, p.config.AuthLookup, p.config.AuthQuery = next.Userlist, next.AuthLookup, next.AuthQuery
 	for _, pl := range dropped {
 		pl.retire()
 	}
@@ -252,14 +274,47 @@ func (p *Proxy) Reload(next Config) error {
 
 // enter finds the pool for a client and counts the client in. Nil means no route
 // serves it. A pool retired between the lookup and the count is passed over
-// for whatever the routing says now.
-func (p *Proxy) enter(database, user string) *pool {
+// for whatever the routing says now. keys are what the client proved when it
+// signed in, which a ClientLogin route signs in to the server with.
+func (p *Proxy) enter(database, user string, keys *scramKeys) *pool {
 	for {
 		pl := p.routing.Load().lookup(database, user)
-		if pl == nil || pl.enter() {
+		if pl == nil {
+			return nil
+		}
+		if pl.core == nil {
+			client, retired := pl.forClient(user, keys)
+			if retired {
+				continue
+			}
+			if pl = client; pl == nil {
+				return nil
+			}
+		}
+		if pl.enter() {
 			return pl
 		}
 	}
+}
+
+// credential is the verifier a client is checked against: the userlist's, or
+// what AuthLookup finds in PostgreSQL. False means neither has one.
+func (p *Proxy) credential(ctx context.Context, user string) (verifier, bool) {
+	if v, ok := p.users.Load().lookup(user); ok {
+		return v, true
+	}
+	if asker := p.lookup.Load(); asker != nil {
+		return asker.verifier(ctx, user)
+	}
+	return verifier{}, false
+}
+
+// newAuthLookup is the config's AuthLookup, or nil without one.
+func newAuthLookup(config Config) (*lookup, error) {
+	if config.AuthLookup == "" {
+		return nil, nil
+	}
+	return newLookup(config.AuthLookup, config.AuthQuery)
 }
 
 // Listen binds the listening socket, so a caller can learn the address before
@@ -670,18 +725,18 @@ func (p *Proxy) upgrade(conn net.Conn) *tls.Conn {
 // Stat reports the pools behind the proxy, every route's added together: real
 // PostgreSQL connections, not clients. RouteStats has them one by one.
 func (p *Proxy) Stat() gpool.Stat {
-	pools := p.routing.Load().pools
-	stats := make(sumStat, len(pools))
-	for i, pl := range pools {
-		stats[i] = pl.core.Stat()
+	var stats sumStat
+	for _, pl := range p.connectionPools() {
+		stats = append(stats, pl.core.Stat())
 	}
 	return stats
 }
 
 // RouteStats reports each route's pool and its queue, in the order the routes
-// were given.
+// were given. A ClientLogin route reports a pool per user signed in so far,
+// with User set to that user.
 func (p *Proxy) RouteStats() []RouteStat {
-	pools := p.routing.Load().pools
+	pools := p.connectionPools()
 	out := make([]RouteStat, len(pools))
 	for i, pl := range pools {
 		out[i] = RouteStat{Database: pl.route.Database, User: pl.route.User, Stat: pl.core.Stat(), Waiting: int(pl.waiters.count.Load())}
@@ -699,10 +754,20 @@ func (p *Proxy) Clients() int {
 // that stays above zero is the sign MaxConns is too low for the load.
 func (p *Proxy) Waiting() int {
 	waiting := 0
-	for _, pl := range p.routing.Load().pools {
+	for _, pl := range p.connectionPools() {
 		waiting += int(pl.waiters.count.Load())
 	}
 	return waiting
+}
+
+// connectionPools is every routed pool that holds connections, a ClientLogin
+// route's pool per user in its place.
+func (p *Proxy) connectionPools() []*pool {
+	var out []*pool
+	for _, pl := range p.routing.Load().pools {
+		out = append(out, pl.members()...)
+	}
+	return out
 }
 
 // Close stops accepting, ends every session, and drains the pool. It is
@@ -742,6 +807,9 @@ func (p *Proxy) Close() {
 	p.mu.Unlock()
 	for _, pl := range open {
 		pl.close()
+	}
+	if asker := p.lookup.Load(); asker != nil {
+		asker.close()
 	}
 }
 

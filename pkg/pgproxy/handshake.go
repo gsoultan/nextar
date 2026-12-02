@@ -60,6 +60,10 @@ type handshake struct {
 	// counted in, so it is the session's to keep or the handshake's to give up.
 	pool *pool
 
+	// keys is what the client proved when it authenticated, for a ClientLogin
+	// route to sign in to the server with.
+	keys *scramKeys
+
 	ctx  context.Context
 	stop context.CancelFunc
 }
@@ -171,7 +175,7 @@ func (s *handshake) startup() error {
 			if database == "" {
 				database = user
 			}
-			if s.pool = s.proxy.enter(database, user); s.pool == nil {
+			if s.pool = s.proxy.enter(database, user, s.keys); s.pool == nil {
 				return errNoRoute
 			}
 			// Only after authentication: an unauthenticated peer must not be
@@ -239,7 +243,7 @@ func (s *handshake) writeByte(value byte) error {
 // and that difference is exactly what turns the proxy into an oracle for which
 // usernames exist.
 func (s *handshake) authenticate(user string) error {
-	credential, known := s.proxy.users.Load().lookup(user)
+	credential, known := s.proxy.credential(s.ctx, user)
 	if !known {
 		credential = s.proxy.decoy
 	}
@@ -272,6 +276,7 @@ func (s *handshake) authenticate(user string) error {
 	if !known {
 		return ErrAuthFailed
 	}
+	s.keys = &scramKeys{verifier: credential, clientKey: scram.clientKey}
 
 	return s.send(appendAuthentication(appendAuthentication(nil, authSASLFinal, signature), authOK, nil))
 }

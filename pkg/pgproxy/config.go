@@ -63,8 +63,33 @@ type Config struct {
 	// client no route serves is refused with "database does not exist".
 	Routes []Route
 
-	// Userlist is the path to the file of client credentials.
+	// Userlist is the path to the file of client credentials. It may be left
+	// out when AuthLookup is given; when both are, the userlist is asked first.
 	Userlist string
+
+	// AuthLookup is a postgres:// connection string for a role the proxy signs
+	// in as to look up client credentials, as PgBouncer's auth_user does. A
+	// client the userlist does not name is checked against the SCRAM verifier
+	// PostgreSQL holds for it now, so a password changed in PostgreSQL takes
+	// effect at the next login and the proxy never stores app passwords.
+	//
+	// A role whose secret is md5, or that has none, is refused: only a SCRAM
+	// verifier can be checked without the password.
+	AuthLookup string
+
+	// AuthQuery returns the verifier for the user given as $1, in its last
+	// column, so PgBouncer's "SELECT usename, passwd FROM ..." form works as it
+	// is. Defaults to DefaultAuthQuery, which reads pg_authid and so needs a
+	// superuser. For a lookup role that is not one, create as a superuser
+	//
+	//	CREATE FUNCTION pgproxy.lookup(name text) RETURNS text
+	//	  LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS
+	//	  $$ SELECT rolpassword FROM pg_authid WHERE rolname = name AND rolcanlogin $$;
+	//	REVOKE ALL ON FUNCTION pgproxy.lookup(text) FROM PUBLIC;
+	//	GRANT EXECUTE ON FUNCTION pgproxy.lookup(text) TO pgproxy_lookup;
+	//
+	// and set AuthQuery to "SELECT pgproxy.lookup($1)".
+	AuthQuery string
 
 	// MaxClients bounds concurrent client sessions.
 	MaxClients int
@@ -159,8 +184,11 @@ func (c Config) Validate() error {
 	if err := validateRoutes(c.Routes); err != nil {
 		return err
 	}
-	if c.Userlist == "" {
-		return errors.New("pgproxy: Userlist is required; the proxy will not run unauthenticated")
+	if c.Userlist == "" && c.AuthLookup == "" {
+		return errors.New("pgproxy: Userlist or AuthLookup is required; the proxy will not run unauthenticated")
+	}
+	if c.AuthQuery != "" && c.AuthLookup == "" {
+		return errors.New("pgproxy: AuthQuery is run by AuthLookup, which is not given")
 	}
 	if (c.TLSCert == "") != (c.TLSKey == "") {
 		return errors.New("pgproxy: TLSCert and TLSKey must be given together")
@@ -175,10 +203,10 @@ func (c Config) Validate() error {
 }
 
 // sameListeners reports whether next differs from c only in what Reload may
-// change: the routes and the userlist.
+// change: the routes and the client credentials.
 func (c Config) sameListeners(next Config) bool {
-	c.Upstream, c.Routes, c.Pool, c.Userlist = "", nil, pooling.Config{}, ""
-	next.Upstream, next.Routes, next.Pool, next.Userlist = "", nil, pooling.Config{}, ""
+	c.Upstream, c.Routes, c.Pool, c.Userlist, c.AuthLookup, c.AuthQuery = "", nil, pooling.Config{}, "", "", ""
+	next.Upstream, next.Routes, next.Pool, next.Userlist, next.AuthLookup, next.AuthQuery = "", nil, pooling.Config{}, "", "", ""
 	return c.Listen == next.Listen && c.ListenUnix == next.ListenUnix && c.MaxClients == next.MaxClients &&
 		c.MaxPreparedStatements == next.MaxPreparedStatements && c.MaxReplicationClients == next.MaxReplicationClients &&
 		c.TLSCert == next.TLSCert && c.TLSKey == next.TLSKey

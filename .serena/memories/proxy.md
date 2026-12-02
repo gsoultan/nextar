@@ -296,3 +296,19 @@ only known after authentication, so the userlist stays proxy-wide.
 
 `Close` reads `started` under `starting`, the same lock `startWorkers` holds:
 Close can come while Serve is still bringing the workers up.
+
+## Looked-up logins and ClientLogin
+
+`lookup` keeps one connection as the AuthLookup role and runs AuthQuery with the
+user bound as `$1`, under a mutex, bounded by `lookupTimeout`. Every failure —
+no row, NULL, md5, a server error, a dead connection — is "not known", and the
+handshake runs the decoy exchange for it, so nothing distinguishes them. The
+userlist is asked first.
+
+`scramServer.verify` keeps the recovered ClientKey only when the proof checks
+out. A ClientLogin route has no core of its own (`core == nil`); `forClient`
+makes a pool per user whose driver signs in with `upstream.asClient`, and stores
+the user's latest keys on each login so a changed password takes over at the
+next dial. `scramClient.derive` refuses keys whose salt or iteration count the
+server no longer offers. Anything that walks pools for connections must use
+`members()`/`connectionPools()`, never `routing.pools` directly.

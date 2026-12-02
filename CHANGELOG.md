@@ -39,6 +39,13 @@ reason and the migration.
   Unchanged routes keep their backends; a removed route's pool closes when its
   last client leaves.
 
+- `Config.AuthLookup` and `Config.AuthQuery`: check a client the userlist does
+  not name against the SCRAM verifier PostgreSQL holds for it, as PgBouncer's
+  `auth_user` and `auth_query` do. The userlist becomes optional. md5 and
+  password-less roles are refused.
+- `Route.ClientLogin`: sign backends in as the connecting client with the SCRAM
+  keys it proved, never its password, in a pool per user.
+
 ### Fixed
 
 - `Proxy.Close` called while `Serve` was still starting its workers was a data

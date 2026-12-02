@@ -16,6 +16,11 @@ import (
 type backendDriver struct {
 	upstream *upstream
 
+	// user and keys are set on a ClientLogin pool: every connection signs in as
+	// user with the keys of that user's latest login.
+	user string
+	keys atomic.Pointer[scramKeys]
+
 	// maxPrepared bounds the prepared statements each connection accumulates.
 	maxPrepared int
 
@@ -50,7 +55,7 @@ func (d *backendDriver) Replicate(ctx context.Context, mode string) (*backend, e
 }
 
 func (d *backendDriver) dial(ctx context.Context, extra ...[2]string) (*backend, error) {
-	established, err := d.upstream.connect(ctx, extra...)
+	established, err := d.target().connect(ctx, extra...)
 	if err != nil {
 		return nil, err
 	}
@@ -82,6 +87,14 @@ func (d *backendDriver) dial(ctx context.Context, extra ...[2]string) (*backend,
 		return nil, errTooManyDescriptors
 	}
 	return b, nil
+}
+
+// target is the server and the login to dial it with.
+func (d *backendDriver) target() *upstream {
+	if keys := d.keys.Load(); keys != nil {
+		return d.upstream.asClient(d.user, keys)
+	}
+	return d.upstream
 }
 
 // Close terminates a connection, asking politely first so the server records a

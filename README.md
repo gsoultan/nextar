@@ -779,6 +779,25 @@ and that pool closes when its last client leaves; new clients follow the new
 routes. Listeners, TLS and client limits are fixed for a proxy's life, and a
 reload that changes them is refused.
 
+### Logins checked against PostgreSQL
+
+`Config.AuthLookup` is PgBouncer's `auth_user`: a connection string for a role
+the proxy signs in as to read a client's SCRAM verifier from PostgreSQL, with
+`Config.AuthQuery` (PgBouncer's `auth_query`, `$1` bound as a parameter) or
+`DefaultAuthQuery`. A client the userlist does not name is checked against the
+password PostgreSQL holds now, so changing a password needs no reload and no
+copy of it on the proxy host. A role with an md5 password, or none, is refused
+the same way as a wrong password: only a SCRAM verifier can be checked without
+the password. The default query reads `pg_authid` and needs a superuser; the
+`AuthQuery` documentation shows the `SECURITY DEFINER` function to use instead.
+
+`Route.ClientLogin` signs backends in as the client instead of as the route's
+user, so the server sees each application's own role, grants and row-level
+security. The proxy never has the password: SCRAM lets a server that checked a
+proof recover the client's ClientKey, and that key with the verifier signs in
+to the same server as the same role. Each user gets its own pool, and
+`Pool.MaxConns` is per user, as `pool_size` is in PgBouncer.
+
 ## 🐬 MySQL and MariaDB
 
 MariaDB speaks the MySQL wire protocol, so one implementation serves both; the two

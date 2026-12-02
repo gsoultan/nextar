@@ -238,11 +238,19 @@ func (l *login) authenticate(body []byte) error {
 	case authOK:
 		return nil
 	case authCleartext:
+		// A client's keys answer SCRAM and nothing else. Without this check an
+		// empty password would be sent, which fails, but says less about why.
+		if l.target.keys != nil {
+			return errAuthMethod
+		}
 		if !l.encrypted && !l.target.local() {
 			return errCleartext
 		}
 		return l.sendPassword(terminated(l.target.password))
 	case authMD5:
+		if l.target.keys != nil {
+			return errAuthMethod
+		}
 		if len(data) != 4 {
 			return errLoginProtocol
 		}
@@ -267,7 +275,7 @@ func (l *login) beginSCRAM(mechanisms []byte) error {
 		return errAuthMethod
 	}
 
-	l.scram = &scramClient{password: l.target.password}
+	l.scram = &scramClient{password: l.target.password, keys: l.target.keys}
 	first, err := l.scram.first()
 	if err != nil {
 		return err

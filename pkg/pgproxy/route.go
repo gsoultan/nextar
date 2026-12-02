@@ -31,8 +31,24 @@ type Route struct {
 	User string
 
 	// Upstream is the connection string this route's backends log in with. Its
-	// credentials are the proxy's, not the clients'.
+	// credentials are the proxy's, not the clients' — unless ClientLogin is set.
 	Upstream string
+
+	// ClientLogin signs backends in as the connecting client rather than as
+	// Upstream's user, so the server sees each application's own role, its
+	// grants and its row-level security. Upstream then gives the server,
+	// database and TLS settings, and its user and password, if any, are not
+	// used.
+	//
+	// The proxy never has the client's password. It signs in with the keys the
+	// client proved over SCRAM, which work only if the verifier the client was
+	// checked against is the server's own: one AuthLookup read, or one copied
+	// into the userlist from pg_authid. A role whose password changed since
+	// signs in with its new keys from its next login.
+	//
+	// Each user gets a pool of its own, as in PgBouncer, and Pool.MaxConns is
+	// per user: the server may see that many backends for every role in use.
+	ClientLogin bool
 
 	// Pool configures this route's pool. MaxConns is per route.
 	Pool pooling.Config
