@@ -45,12 +45,51 @@ type Config struct {
 	// Listen is the address clients connect to.
 	Listen string
 
+	// ListenUnix, when set, is a unix socket path clients may also connect to,
+	// such as /var/run/postgresql/.s.PGSQL.6432 — where libpq looks for a
+	// server on port 6432 when it is given a directory as its host. A socket
+	// file left behind by a process that has gone is replaced; one something
+	// still answers on is not, and Listen fails.
+	ListenUnix string
+
 	// Upstream is the PostgreSQL connection string the proxy pools against. It
-	// carries the proxy's own credentials, which are not the clients'.
+	// carries the proxy's own credentials, which are not the clients'. Every
+	// client reaches it, whichever database it asks for. Give Upstream or
+	// Routes, not both.
 	Upstream string
 
-	// Userlist is the path to the file of client credentials.
+	// Routes sends clients to different upstreams by the database, and
+	// optionally the user, they ask for, each through a pool of its own. A
+	// client no route serves is refused with "database does not exist".
+	Routes []Route
+
+	// Userlist is the path to the file of client credentials. It may be left
+	// out when AuthLookup is given; when both are, the userlist is asked first.
 	Userlist string
+
+	// AuthLookup is a postgres:// connection string for a role the proxy signs
+	// in as to look up client credentials, as PgBouncer's auth_user does. A
+	// client the userlist does not name is checked against the SCRAM verifier
+	// PostgreSQL holds for it now, so a password changed in PostgreSQL takes
+	// effect at the next login and the proxy never stores app passwords.
+	//
+	// A role whose secret is md5, or that has none, is refused: only a SCRAM
+	// verifier can be checked without the password.
+	AuthLookup string
+
+	// AuthQuery returns the verifier for the user given as $1, in its last
+	// column, so PgBouncer's "SELECT usename, passwd FROM ..." form works as it
+	// is. Defaults to DefaultAuthQuery, which reads pg_authid and so needs a
+	// superuser. For a lookup role that is not one, create as a superuser
+	//
+	//	CREATE FUNCTION pgproxy.lookup(name text) RETURNS text
+	//	  LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog AS
+	//	  $$ SELECT rolpassword FROM pg_authid WHERE rolname = name AND rolcanlogin $$;
+	//	REVOKE ALL ON FUNCTION pgproxy.lookup(text) FROM PUBLIC;
+	//	GRANT EXECUTE ON FUNCTION pgproxy.lookup(text) TO pgproxy_lookup;
+	//
+	// and set AuthQuery to "SELECT pgproxy.lookup($1)".
+	AuthQuery string
 
 	// MaxClients bounds concurrent client sessions.
 	MaxClients int
@@ -86,9 +125,9 @@ type Config struct {
 	// max_wal_senders.
 	MaxReplicationClients int
 
-	// Pool is the shared engine's configuration. MaxConns here is the number of
-	// real PostgreSQL backends, which is the number this whole exercise exists
-	// to keep small.
+	// Pool is the shared engine's configuration for Upstream. MaxConns here is
+	// the number of real PostgreSQL backends, which is the number this whole
+	// exercise exists to keep small. With Routes, each route has its own.
 	Pool pooling.Config
 
 	// TLSCert and TLSKey enable TLS on the client side. Without them a client's
@@ -110,16 +149,46 @@ func (c Config) WithDefaults() Config {
 		c.MaxPreparedStatements = defaultMaxPreparedStatements
 	}
 	c.Pool = c.Pool.WithDefaults()
+	c.Routes = withRouteDefaults(c.Routes)
 	return c
+}
+
+func withRouteDefaults(routes []Route) []Route {
+	if routes == nil {
+		return nil
+	}
+	out := make([]Route, len(routes))
+	for i, r := range routes {
+		out[i] = r.withDefaults()
+	}
+	return out
+}
+
+// routes reports the routes the proxy runs: Routes, or Upstream as the one
+// route every client takes.
+func (c Config) routes() []Route {
+	if len(c.Routes) > 0 {
+		return c.Routes
+	}
+	return []Route{{Database: AnyDatabase, Upstream: c.Upstream, Pool: c.Pool}}
 }
 
 // Validate reports why the config cannot be used, if it cannot.
 func (c Config) Validate() error {
-	if c.Upstream == "" {
-		return errors.New("pgproxy: Upstream connection string is required")
+	if c.Upstream == "" && len(c.Routes) == 0 {
+		return errors.New("pgproxy: Upstream connection string or Routes is required")
 	}
-	if c.Userlist == "" {
-		return errors.New("pgproxy: Userlist is required; the proxy will not run unauthenticated")
+	if c.Upstream != "" && len(c.Routes) > 0 {
+		return errors.New("pgproxy: give Upstream or Routes, not both")
+	}
+	if err := validateRoutes(c.Routes); err != nil {
+		return err
+	}
+	if c.Userlist == "" && c.AuthLookup == "" {
+		return errors.New("pgproxy: Userlist or AuthLookup is required; the proxy will not run unauthenticated")
+	}
+	if c.AuthQuery != "" && c.AuthLookup == "" {
+		return errors.New("pgproxy: AuthQuery is run by AuthLookup, which is not given")
 	}
 	if (c.TLSCert == "") != (c.TLSKey == "") {
 		return errors.New("pgproxy: TLSCert and TLSKey must be given together")
@@ -131,4 +200,28 @@ func (c Config) Validate() error {
 		return fmt.Errorf("pgproxy: MaxReplicationClients must not be negative, got %d", c.MaxReplicationClients)
 	}
 	return c.Pool.Validate()
+}
+
+// sameListeners reports whether next differs from c only in what Reload may
+// change: the routes and the client credentials.
+func (c Config) sameListeners(next Config) bool {
+	c.Upstream, c.Routes, c.Pool, c.Userlist, c.AuthLookup, c.AuthQuery = "", nil, pooling.Config{}, "", "", ""
+	next.Upstream, next.Routes, next.Pool, next.Userlist, next.AuthLookup, next.AuthQuery = "", nil, pooling.Config{}, "", "", ""
+	return c.Listen == next.Listen && c.ListenUnix == next.ListenUnix && c.MaxClients == next.MaxClients &&
+		c.MaxPreparedStatements == next.MaxPreparedStatements && c.MaxReplicationClients == next.MaxReplicationClients &&
+		c.TLSCert == next.TLSCert && c.TLSKey == next.TLSKey
+}
+
+func validateRoutes(routes []Route) error {
+	seen := make(map[routeKey]bool, len(routes))
+	for _, r := range routes {
+		if err := r.validate(); err != nil {
+			return err
+		}
+		if seen[r.key()] {
+			return fmt.Errorf("pgproxy: two routes for database %q and user %q", r.Database, r.User)
+		}
+		seen[r.key()] = true
+	}
+	return nil
 }

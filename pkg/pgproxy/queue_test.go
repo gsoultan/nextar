@@ -52,6 +52,7 @@ func (d *pairDriver) Recyclable(context.Context, *backend) bool { return true }
 // the test is the only thing that moves.
 type queueFixture struct {
 	proxy  *Proxy
+	pool   *pool
 	driver *pairDriver
 	worker *worker
 }
@@ -70,8 +71,9 @@ func newQueueFixture(t *testing.T) *queueFixture {
 		t.Fatalf("newPoller() = %v", err)
 	}
 
-	proxy := &Proxy{core: core, socks: socks, poller: poller, clients: make(chan struct{}, 8), sessions: map[cancelKey]*session{}}
+	proxy := &Proxy{socks: socks, poller: poller, clients: make(chan struct{}, 8), sessions: map[cancelKey]*session{}}
 	proxy.ctx, proxy.stop = context.WithCancel(context.Background())
+	pl := &pool{proxy: proxy, core: core}
 
 	// No worker threads means nobody to post to, and the pool is opened to its
 	// ceiling up front so that nothing tries to dial in the background either.
@@ -89,7 +91,7 @@ func newQueueFixture(t *testing.T) *queueFixture {
 			_ = syscall.Close(peer)
 		}
 	})
-	return &queueFixture{proxy: proxy, driver: driver, worker: newWorker(proxy)}
+	return &queueFixture{proxy: proxy, pool: pl, driver: driver, worker: newWorker(proxy)}
 }
 
 // client makes a session whose client has already sent the given bytes, and
@@ -106,7 +108,8 @@ func (f *queueFixture) client(t *testing.T, sent []byte) (*session, int) {
 	}
 	t.Cleanup(func() { _ = syscall.Close(pair[1]) })
 
-	s := &session{proxy: f.proxy}
+	s := &session{proxy: f.proxy, pool: f.pool}
+	f.pool.enter()
 	s.client.fd = pair[0]
 	s.client.owner.Store(s)
 	s.client.in = bytes.Clone(sent)
@@ -134,7 +137,7 @@ func TestSessionClaimedButNotYetGrantedDoesNotQueueAgain(t *testing.T) {
 	query := simpleQuery("SELECT 1")
 
 	// Every backend is out, so the session queues.
-	holder, err := f.proxy.core.Acquire(t.Context())
+	holder, err := f.pool.core.Acquire(t.Context())
 	if err != nil {
 		t.Fatalf("Acquire() = %v", err)
 	}
@@ -146,11 +149,11 @@ func TestSessionClaimedButNotYetGrantedDoesNotQueueAgain(t *testing.T) {
 
 	// Another thread releases the backend and claims the session for it...
 	holder.Release()
-	handle, ok := f.proxy.core.TryAcquire()
+	handle, ok := f.pool.core.TryAcquire()
 	if !ok {
 		t.Fatal("TryAcquire() after a release = miss")
 	}
-	if claimed := f.proxy.waiters.pop(); claimed != s {
+	if claimed := f.pool.waiters.pop(); claimed != s {
 		t.Fatalf("pop() = %p, want the queued session %p", claimed, s)
 	}
 
@@ -173,7 +176,7 @@ func TestSessionClaimedButNotYetGrantedDoesNotQueueAgain(t *testing.T) {
 	if err != nil || !bytes.Equal(received[:n], query) {
 		t.Fatalf("the server received %q (%v), want the query the client was waiting to send", received[:max(n, 0)], err)
 	}
-	if got := f.proxy.core.Stat().ActiveConnections(); got != 1 {
+	if got := f.pool.core.Stat().ActiveConnections(); got != 1 {
 		t.Fatalf("ActiveConnections() = %d, want 1", got)
 	}
 }

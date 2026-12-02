@@ -15,6 +15,12 @@ import (
 type scramServer struct {
 	verifier verifier
 
+	// clientKey is what the client proved it holds, recovered from its proof
+	// once the proof checks out. With the verifier it is enough to sign in to
+	// PostgreSQL as the same role, which is what a ClientLogin route does; it is
+	// a credential, and is kept in memory only.
+	clientKey []byte
+
 	gs2Header       string
 	clientFirstBare string
 	serverFirst     string
@@ -96,6 +102,7 @@ func (s *scramServer) verify(clientFinal []byte) ([]byte, error) {
 		return nil, ErrAuthFailed
 	}
 
+	s.clientKey = clientKey
 	server := sign(s.verifier.serverKey, authMessage)
 	return []byte("v=" + base64.StdEncoding.EncodeToString(server)), nil
 }

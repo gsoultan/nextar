@@ -32,7 +32,13 @@ func (u userlist) lookup(name string) (verifier, bool) {
 //	# comments and blank lines are ignored
 //	app:SCRAM-SHA-256$4096:zW1B…$Vk9x…:Qm4t…
 //	dev:hunter2
+//
+// No path is an empty list, for a proxy whose clients are all looked up in
+// PostgreSQL instead.
 func loadUserlist(path string) (userlist, error) {
+	if path == "" {
+		return userlist{}, nil
+	}
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err

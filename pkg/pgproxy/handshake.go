@@ -33,6 +33,9 @@ const (
 // as a cancellation request, without it being a failure.
 var errHandled = errors.New("pgproxy: connection handled during startup")
 
+// errNoRoute refuses a client that authenticated for a database no route serves.
+var errNoRoute = errors.New("pgproxy: no route for that database")
+
 // handshake is one client connection from accept until it is authenticated.
 //
 // It runs on a goroutine of its own, with ordinary blocking reads, because that
@@ -52,6 +55,14 @@ type handshake struct {
 	// pinned is the dedicated server connection opened for a client that asked
 	// for replication, and nil for everyone else.
 	pinned *backend
+
+	// pool is the route the client was sent to once it authenticated. It is
+	// counted in, so it is the session's to keep or the handshake's to give up.
+	pool *pool
+
+	// keys is what the client proved when it authenticated, for a ClientLogin
+	// route to sign in to the server with.
+	keys *scramKeys
 
 	ctx  context.Context
 	stop context.CancelFunc
@@ -87,7 +98,7 @@ func (s *handshake) serve() bool {
 	// A client is entitled to send its first query without waiting to be asked,
 	// so whatever is already in the read buffer travels with the connection.
 	early, _ := s.reader.Peek(s.reader.Buffered())
-	if err := s.proxy.adopt(s.conn, s.key, early, s.pinned); err != nil {
+	if err := s.proxy.adopt(s.conn, s.key, early, s.pinned, s.pool); err != nil {
 		s.abandon()
 		return false
 	}
@@ -98,8 +109,12 @@ func (s *handshake) serve() bool {
 // connection opened for it if there was one.
 func (s *handshake) abandon() {
 	if s.pinned != nil {
-		s.proxy.endReplication(s.pinned)
+		s.proxy.endReplication(s.pool, s.pinned)
 		s.pinned = nil
+	}
+	if s.pool != nil {
+		s.pool.leave()
+		s.pool = nil
 	}
 	_ = s.conn.Close()
 }
@@ -150,13 +165,23 @@ func (s *handshake) startup() error {
 					return err
 				}
 			}
-			if err := s.authenticate(parameterOf(body, "user")); err != nil {
+			user := parameterOf(body, "user")
+			if err := s.authenticate(user); err != nil {
 				return err
+			}
+			// Only after authentication, so that which databases exist is told
+			// to no one who cannot sign in.
+			database := parameterOf(body, "database")
+			if database == "" {
+				database = user
+			}
+			if s.pool = s.proxy.enter(database, user, s.keys); s.pool == nil {
+				return errNoRoute
 			}
 			// Only after authentication: an unauthenticated peer must not be
 			// able to make the proxy dial the server.
 			if mode, wanted := replicationMode(parameterOf(body, "replication")); wanted {
-				if s.pinned, err = s.proxy.replicate(s.ctx, mode); err != nil {
+				if s.pinned, err = s.proxy.replicate(s.ctx, s.pool, mode); err != nil {
 					return err
 				}
 			}
@@ -218,7 +243,7 @@ func (s *handshake) writeByte(value byte) error {
 // and that difference is exactly what turns the proxy into an oracle for which
 // usernames exist.
 func (s *handshake) authenticate(user string) error {
-	credential, known := s.proxy.users.lookup(user)
+	credential, known := s.proxy.credential(s.ctx, user)
 	if !known {
 		credential = s.proxy.decoy
 	}
@@ -251,6 +276,7 @@ func (s *handshake) authenticate(user string) error {
 	if !known {
 		return ErrAuthFailed
 	}
+	s.keys = &scramKeys{verifier: credential, clientKey: scram.clientKey}
 
 	return s.send(appendAuthentication(appendAuthentication(nil, authSASLFinal, signature), authOK, nil))
 }
@@ -313,10 +339,10 @@ func (s *handshake) ready() error {
 	// Serve warms these before accepting anyone, so this only does anything if
 	// the server was unreachable then. Paying one connection here is better than
 	// telling a client nothing about the server it is about to use.
-	s.proxy.warm(s.ctx)
+	s.pool.warm(s.ctx)
 
 	var buf []byte
-	for name, value := range s.proxy.parameters() {
+	for name, value := range s.pool.parameters() {
 		buf = appendParameterStatus(buf, name, value)
 	}
 	buf = appendBackendKeyData(buf, s.key.pid, []byte(s.key.secret))
@@ -338,6 +364,8 @@ func (s *handshake) reject(cause error) {
 	switch {
 	case errors.Is(cause, ErrAuthFailed):
 		code, text = "28P01", "authentication failed"
+	case errors.Is(cause, errNoRoute):
+		code, text = "3D000", "database does not exist"
 	case errors.Is(cause, errReplicationDisabled):
 		code, text = "0A000", "replication connections are not enabled on this proxy"
 	case errors.Is(cause, errReplicationFull):

@@ -26,6 +26,31 @@ reason and the migration.
 
 ## [Unreleased]
 
+### Added
+
+- `pgproxy.Route` and `Config.Routes`: several databases, and users within them,
+  on one listener, each with its own upstream and pool, as PgBouncer's
+  `[databases]` section does. `AnyDatabase` is the fallback route. A database no
+  route serves is refused with `3D000`. `Proxy.RouteStats` reports each route;
+  `Stat` and `Waiting` sum them.
+- `Config.ListenUnix`: serve a unix socket as well, taking over a stale socket
+  file but never a live one.
+- `Proxy.Reload`: change routes and the userlist without dropping clients.
+  Unchanged routes keep their backends; a removed route's pool closes when its
+  last client leaves.
+
+- `Config.AuthLookup` and `Config.AuthQuery`: check a client the userlist does
+  not name against the SCRAM verifier PostgreSQL holds for it, as PgBouncer's
+  `auth_user` and `auth_query` do. The userlist becomes optional. md5 and
+  password-less roles are refused.
+- `Route.ClientLogin`: sign backends in as the connecting client with the SCRAM
+  keys it proved, never its password, in a pool per user.
+
+### Fixed
+
+- `Proxy.Close` called while `Serve` was still starting its workers was a data
+  race, and could leave the workers running.
+
 ## [1.2.0] - 2026-11-30
 
 ### Added
