@@ -28,6 +28,19 @@ func (r *routing) add(key routeKey, pl *pool) {
 	r.pools = append(r.pools, pl)
 }
 
+// resizable reports the pool of this routing that runs this route but for its
+// pool size, if its ceiling can be moved to the route's in place, or nil.
+func (r *routing) resizable(route Route) *pool {
+	if r == nil {
+		return nil
+	}
+	pl := r.byKey[route.key()]
+	if pl == nil || !pl.resizableTo(route) {
+		return nil
+	}
+	return pl
+}
+
 // find reports the pool of this routing that runs exactly this route, so a
 // Reload can keep it, or nil. A nil routing has none.
 func (r *routing) find(route Route) *pool {

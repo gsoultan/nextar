@@ -75,6 +75,44 @@ jobs:
           done
           exit $status
 
+  # The pooler speaks PostgreSQL's wire protocol itself, so a server release can
+  # break it without any Go code changing: 18 brought protocol 3.2 and a longer
+  # cancel key. Every supported major runs the pooler's own tests, so a new one
+  # is a failing check rather than a production surprise. Add a version here
+  # the day its image is published.
+  pgproxy:
+    name: pgproxy on PostgreSQL ${{ matrix.postgres }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ['14', '15', '16', '17', '18', '19']
+    env:
+      GPOOL_POSTGRES_IMAGE: docker.io/library/postgres:${{ matrix.postgres }}-alpine
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Start PostgreSQL ${{ matrix.postgres }}
+        run: ./.junie/scripts/testdbs.sh up postgres
+
+      - name: pkg/pgproxy and gpoolproxy
+        run: |
+          eval "$(./.junie/scripts/testdbs.sh env)"
+          if [ -z "$DATABASE_URL" ]; then
+            echo "::error::PostgreSQL ${{ matrix.postgres }} never became ready, so every test would skip"
+            exit 1
+          fi
+          go test -race -count=1 -timeout 15m ./pkg/pgproxy/
+          cd examples/gpoolproxy && go test -race -count=1 -timeout 15m ./...
+
+      - name: Stop PostgreSQL
+        if: always()
+        run: ./.junie/scripts/testdbs.sh down postgres
+
   integration:
     name: Integration (5 engines)
     runs-on: ubuntu-latest

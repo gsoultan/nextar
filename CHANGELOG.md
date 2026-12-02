@@ -26,6 +26,18 @@ reason and the migration.
 
 ## [Unreleased]
 
+### Changed
+
+- `pgproxy.Proxy.Reload` resizes a route's pool in place when only
+  `Pool.MaxConns` changed and the new size is within `Pool.MaxConnsLimit`.
+  Before, it replaced the pool, so connected clients stayed on the old size and
+  a second set of backends opened beside the first.
+
+### Added
+
+- CI runs the pgproxy tests against PostgreSQL 14 through 19 with a real
+  server. They had only ever run without one in CI, where they skip.
+
 ### Added
 
 - `pgproxy.Route` and `Config.Routes`: several databases, and users within them,

@@ -17,8 +17,15 @@ import (
 // are. The replaced pool is retired: it serves the sessions it has and closes
 // when the last of them leaves.
 type pool struct {
-	proxy  *Proxy
-	route  Route
+	proxy *Proxy
+
+	// route is what the pool runs, and moves only with a Reload that resizes
+	// it, under mu and the proxy's reloading lock. database and user are the
+	// part that never moves, for whatever reads the pool without either.
+	route    Route
+	database string
+	user     string
+
 	core   *pooling.Core[*backend]
 	driver *backendDriver
 
@@ -50,7 +57,7 @@ func newPool(p *Proxy, route Route) (*pool, error) {
 		if _, err := parseTarget(route.Upstream); err != nil {
 			return nil, err
 		}
-		return &pool{proxy: p, route: route, clients: make(map[string]*pool)}, nil
+		return &pool{proxy: p, route: route, database: route.Database, user: route.User, clients: make(map[string]*pool)}, nil
 	}
 	upstream, err := parseUpstream(route.Upstream)
 	if err != nil {
@@ -66,7 +73,7 @@ func openPool(p *Proxy, route Route, driver *backendDriver) (*pool, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &pool{proxy: p, route: route, core: core, driver: driver}, nil
+	return &pool{proxy: p, route: route, database: route.Database, user: route.User, core: core, driver: driver}, nil
 }
 
 // forClient is the pool of a ClientLogin route that signs in as user, made on
@@ -106,6 +113,33 @@ func (pl *pool) forClient(user string, keys *scramKeys) (client *pool, retired b
 	pl.proxy.track(client)
 	pl.clients[user] = client
 	return client, false
+}
+
+// resizableTo reports whether next differs from the route only in a pool size
+// this pool's engines can move to without being replaced.
+func (pl *pool) resizableTo(next Route) bool {
+	current := pl.route
+	limit, size := current.Pool.MaxConnsLimit, next.Pool.MaxConns
+	current.Pool.MaxConns, current.Pool.MaxConnsLimit = 0, 0
+	next.Pool.MaxConns, next.Pool.MaxConnsLimit = 0, 0
+	return current == next && size <= limit
+}
+
+// resize moves the pool's ceiling, and every per-user pool's, to route's. A
+// connected client stays where it is: a smaller ceiling is reached as
+// connections are released, never by taking one away.
+func (pl *pool) resize(route Route) {
+	pl.mu.Lock()
+	defer pl.mu.Unlock()
+	pl.route = route
+	if pl.core != nil {
+		_ = pl.core.SetMaxConns(route.Pool.MaxConns)
+	}
+	for user, client := range pl.clients {
+		client.route = route
+		client.route.User = user
+		_ = client.core.SetMaxConns(route.Pool.MaxConns)
+	}
 }
 
 // members is the pools that hold this route's connections: itself, or a

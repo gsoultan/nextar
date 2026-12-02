@@ -184,6 +184,14 @@ func (p *Proxy) route(routes []Route, current *routing) (*routing, []*pool, erro
 			table.add(r.key(), old)
 			continue
 		}
+		if old := current.resizable(r); old != nil {
+			// Only the size changed: the pool and its connections stay,
+			// rather than a second pool opening beside them.
+			old.resize(r)
+			kept[old] = true
+			table.add(r.key(), old)
+			continue
+		}
 		pl, err := newPool(p, r)
 		if err != nil {
 			for _, opened := range table.pools {
@@ -739,7 +747,7 @@ func (p *Proxy) RouteStats() []RouteStat {
 	pools := p.connectionPools()
 	out := make([]RouteStat, len(pools))
 	for i, pl := range pools {
-		out[i] = RouteStat{Database: pl.route.Database, User: pl.route.User, Stat: pl.core.Stat(), Waiting: int(pl.waiters.count.Load())}
+		out[i] = RouteStat{Database: pl.database, User: pl.user, Stat: pl.core.Stat(), Waiting: int(pl.waiters.count.Load())}
 	}
 	return out
 }

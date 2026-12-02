@@ -782,8 +782,9 @@ on is refused, and a file that is not a socket is never removed.
 route that did not change keeps its pool and its open backends. A client already
 on a route that was removed or changed stays where it is until it disconnects,
 and that pool closes when its last client leaves; new clients follow the new
-routes. Listeners, TLS and client limits are fixed for a proxy's life, and a
-reload that changes them is refused.
+routes. A route whose only change is its size keeps its pool and moves the
+ceiling in place, up to `Pool.MaxConnsLimit`. Listeners, TLS and client limits
+are fixed for a proxy's life, and a reload that changes them is refused.
 
 ### Logins checked against PostgreSQL
 

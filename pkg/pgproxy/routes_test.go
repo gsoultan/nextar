@@ -285,3 +285,38 @@ func TestProxyCloseRacingServe(t *testing.T) {
 		startRouted(t, func(c *Config) { c.Upstream = upstreamURL(t, "close-race") })
 	}
 }
+
+// A reload that changes only a route's size moves the ceiling of the pool it
+// has. Replacing the pool instead left every connected client on the old size
+// and opened a second set of backends beside the first.
+func TestProxyReloadResizesInPlace(t *testing.T) {
+	route := Route{Database: "alpha", Upstream: upstreamURL(t, "resize-alpha"), Pool: pooling.Config{MaxConns: 2, MaxConnsLimit: 50}}
+	r := startRouted(t, func(c *Config) { c.Routes = []Route{route} })
+	before := r.proxy.routing.Load().lookup("alpha", proxyUser)
+
+	grown := route
+	grown.Pool.MaxConns = 6
+	next := r.config
+	next.Routes = []Route{grown}
+	if err := r.proxy.Reload(next); err != nil {
+		t.Fatalf("Reload() = %v", err)
+	}
+	after := r.proxy.routing.Load().lookup("alpha", proxyUser)
+	if after != before {
+		t.Fatal("a change of size replaced the pool")
+	}
+	if got := after.core.MaxConns(); got != 6 {
+		t.Fatalf("MaxConns() = %d after the reload, want 6", got)
+	}
+
+	// Past the limit the engine was built with, it cannot be moved in place.
+	tooBig := route
+	tooBig.Pool.MaxConns = 80
+	next.Routes = []Route{tooBig}
+	if err := r.proxy.Reload(next); err != nil {
+		t.Fatalf("Reload() = %v", err)
+	}
+	if r.proxy.routing.Load().lookup("alpha", proxyUser) == before {
+		t.Fatal("a size past MaxConnsLimit was forced onto the old pool")
+	}
+}

@@ -85,7 +85,7 @@ amd64_flags() {
 
 image_of() {
   case "$1" in
-    postgres)   echo "docker.io/library/postgres:17-alpine" ;;
+    postgres)   echo "${GPOOL_POSTGRES_IMAGE:-docker.io/library/postgres:17-alpine}" ;;
     mysql)      echo "docker.io/library/mysql:8.4" ;;
     mariadb)    echo "docker.io/library/mariadb:11" ;;
     clickhouse) echo "docker.io/clickhouse/clickhouse-server:24-alpine" ;;
