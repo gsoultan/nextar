@@ -312,3 +312,24 @@ the user's latest keys on each login so a changed password takes over at the
 next dial. `scramClient.derive` refuses keys whose salt or iteration count the
 server no longer offers. Anything that walks pools for connections must use
 `members()`/`connectionPools()`, never `routing.pools` directly.
+
+## Session pinning (`Pinning`)
+
+On by default. `scan.go` reads every Query and Parse before it is forwarded (a
+resumable lexer, zero allocations, skips comments/strings/quoted
+identifiers/dollar quotes); a statement with session state pins the client to
+its backend. Conventions that must hold:
+
+- **Refuse before sending, never after.** At the cap a refusable statement is
+  replaced with a `DO` block raising `53300`, so the server's own error shape and
+  transaction-failure semantics apply. A Query too large to hold whole, or a
+  Parse after others in its batch, has already gone: it pins past the cap and is
+  flagged `OverCap`.
+- **Unpin only on the server's word.** A clearing statement sets `check`; the
+  next boundary sends `probeSQL` and unpins on zero. Never unpin from the
+  scanner alone — `DROP` of an ordinary table also "may clear".
+- **A client leaving pinned taints its backend**; `Recyclable` runs `DISCARD
+  ALL` and clears the prepared-statement record before reuse.
+- `pins.count` is lock-free so a client that never pins pays one load. The
+  policy is an `atomic.Pointer`, swapped by `Reload` (`repin`, `resize`);
+  `Route.sameServer` ignores Pinning so a policy change never replaces a pool.

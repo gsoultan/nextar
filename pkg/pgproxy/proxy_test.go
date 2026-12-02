@@ -64,6 +64,14 @@ func startProxyLimited(t *testing.T, pool pooling.Config, maxPrepared int) strin
 // startProxyWith is startProxy for a test that needs to set something else.
 func startProxyWith(t *testing.T, configure func(*Config)) string {
 	t.Helper()
+	_, url := startProxyHandle(t, configure)
+	return url
+}
+
+// startProxyHandle is startProxyWith for a test that also asks the proxy
+// itself.
+func startProxyHandle(t *testing.T, configure func(*Config)) (*Proxy, string) {
+	t.Helper()
 
 	credential, err := deriveVerifier(proxyPassword, defaultSCRAMIterations)
 	if err != nil {
@@ -98,7 +106,7 @@ func startProxyWith(t *testing.T, configure func(*Config)) string {
 		}
 	})
 
-	return fmt.Sprintf("postgres://%s:%s@%s/postgres?sslmode=disable", proxyUser, proxyPassword, proxy.Addr())
+	return proxy, fmt.Sprintf("postgres://%s:%s@%s/postgres?sslmode=disable", proxyUser, proxyPassword, proxy.Addr())
 }
 
 func TestProxyRunsQueries(t *testing.T) {

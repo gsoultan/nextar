@@ -786,6 +786,39 @@ routes. A route whose only change is its size keeps its pool and moves the
 ceiling in place, up to `Pool.MaxConnsLimit`. Listeners, TLS and client limits
 are fixed for a proxy's life, and a reload that changes them is refused.
 
+### Session pinning
+
+Transaction mode hands a client a server connection for one transaction, so
+state a client leaves on its session is lost to it and found by someone else.
+`Config.Pinning` (and `Route.Pinning`, which overrides it) closes that gap
+without a second pool in session mode. It is on by default.
+
+The proxy reads each Query and Parse before forwarding it. A statement that
+leaves session state pins its client to the connection it is on: a
+session-level advisory lock (`pg_advisory_lock`, not the `_xact_` forms),
+`LISTEN`, a `SET` that is not `SET LOCAL`, `set_config`, a temporary table, a
+cursor `WITH HOLD`, or an SQL `PREPARE`. Flyway and Liquibase, which hold an
+advisory lock for a whole migration, are the case this exists for. Reading
+costs under a microsecond and no allocation per statement
+(`BenchmarkScanSQL`); comments, strings, quoted identifiers and dollar-quoted
+bodies are skipped.
+
+A pinned client is unpinned when a statement that may clear its state (an
+unlock, `UNLISTEN`, `RESET`, `DISCARD`, `CLOSE`, `DEALLOCATE`, `DROP`) is
+followed by a transaction boundary at which one probe query finds none left. A
+client that disconnects still pinned has its connection reset with
+`DISCARD ALL` before anyone else gets it.
+
+`Pinning.MaxPinned` caps the connections pinned clients may hold; zero is a
+quarter of `MaxConns`, at least one and at most `MaxConns - 1`. At the cap a
+statement that would pin is refused before it runs with SQLSTATE `53300`, and
+the client's connection stays usable. `Pinning.Always` pins clients by user or
+`application_name` (a trailing `*` matches a prefix) from their first statement,
+for state the reading cannot see, such as a `SET` inside a function.
+`Proxy.Pinned` lists who is pinned, why, since when and on which backend PID;
+`RouteStats` adds `Pinned`, `MaxPinned` and `PinsRefused`. A `Reload` changes
+pinning on a running pool. `Pinning.Off` restores plain transaction mode.
+
 ### Logins checked against PostgreSQL
 
 `Config.AuthLookup` is PgBouncer's `auth_user`: a connection string for a role

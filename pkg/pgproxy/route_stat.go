@@ -12,4 +12,9 @@ type RouteStat struct {
 	Stat gpool.Stat
 	// Waiting is the sessions queued for one of them.
 	Waiting int
+	// Pinned is the connections held by pinned clients, MaxPinned how many
+	// may be, and PinsRefused the statements refused at that cap since start.
+	Pinned      int
+	MaxPinned   int
+	PinsRefused int64
 }

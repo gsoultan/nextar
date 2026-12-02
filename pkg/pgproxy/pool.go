@@ -47,6 +47,10 @@ type pool struct {
 	// and orders their creation against retire.
 	mu      sync.Mutex
 	clients map[string]*pool
+
+	// pins is the sessions holding a connection between transactions for
+	// the session state on it, and the Pinning they are held under.
+	pins pins
 }
 
 // newPool parses the route's upstream and opens its engine. Nothing is dialed.
@@ -57,7 +61,9 @@ func newPool(p *Proxy, route Route) (*pool, error) {
 		if _, err := parseTarget(route.Upstream); err != nil {
 			return nil, err
 		}
-		return &pool{proxy: p, route: route, database: route.Database, user: route.User, clients: make(map[string]*pool)}, nil
+		pl := &pool{proxy: p, route: route, database: route.Database, user: route.User, clients: make(map[string]*pool)}
+		pl.pins.setPolicy(route.pinning())
+		return pl, nil
 	}
 	upstream, err := parseUpstream(route.Upstream)
 	if err != nil {
@@ -73,7 +79,9 @@ func openPool(p *Proxy, route Route, driver *backendDriver) (*pool, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &pool{proxy: p, route: route, database: route.Database, user: route.User, core: core, driver: driver}, nil
+	pl := &pool{proxy: p, route: route, database: route.Database, user: route.User, core: core, driver: driver}
+	pl.pins.setPolicy(route.pinning())
+	return pl, nil
 }
 
 // forClient is the pool of a ClientLogin route that signs in as user, made on
@@ -122,7 +130,7 @@ func (pl *pool) resizableTo(next Route) bool {
 	limit, size := current.Pool.MaxConnsLimit, next.Pool.MaxConns
 	current.Pool.MaxConns, current.Pool.MaxConnsLimit = 0, 0
 	next.Pool.MaxConns, next.Pool.MaxConnsLimit = 0, 0
-	return current == next && size <= limit
+	return current.sameServer(next) && size <= limit
 }
 
 // resize moves the pool's ceiling, and every per-user pool's, to route's. A
@@ -132,14 +140,36 @@ func (pl *pool) resize(route Route) {
 	pl.mu.Lock()
 	defer pl.mu.Unlock()
 	pl.route = route
+	pl.pins.setPolicy(route.pinning())
 	if pl.core != nil {
 		_ = pl.core.SetMaxConns(route.Pool.MaxConns)
 	}
 	for user, client := range pl.clients {
 		client.route = route
 		client.route.User = user
+		client.pins.setPolicy(route.pinning())
 		_ = client.core.SetMaxConns(route.Pool.MaxConns)
 	}
+}
+
+// repin applies a route's Pinning to a pool kept by a Reload, and to every
+// per-user pool of it. Sessions already pinned stay pinned; a lower cap
+// refuses new pins until the count is under it.
+func (pl *pool) repin(route Route) {
+	pl.mu.Lock()
+	defer pl.mu.Unlock()
+	pl.route.Pinning = route.Pinning
+	pl.pins.setPolicy(route.pinning())
+	for _, client := range pl.clients {
+		client.route.Pinning = route.Pinning
+		client.pins.setPolicy(route.pinning())
+	}
+}
+
+// pinningOn reports whether sessions of this pool are read for session state.
+func (pl *pool) pinningOn() bool {
+	p := pl.pins.policy.Load()
+	return p != nil && !p.Off
 }
 
 // members is the pools that hold this route's connections: itself, or a

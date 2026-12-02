@@ -130,6 +130,11 @@ type Config struct {
 	// exercise exists to keep small. With Routes, each route has its own.
 	Pool pooling.Config
 
+	// Pinning keeps a client on one server connection while it holds session
+	// state; see Pinning. It applies to every route that does not set its own,
+	// and a Reload changes it without a restart.
+	Pinning Pinning
+
 	// TLSCert and TLSKey enable TLS on the client side. Without them a client's
 	// SSLRequest is refused and credentials cross the client link protected only
 	// by SCRAM, which authenticates but does not encrypt.
@@ -167,10 +172,17 @@ func withRouteDefaults(routes []Route) []Route {
 // routes reports the routes the proxy runs: Routes, or Upstream as the one
 // route every client takes.
 func (c Config) routes() []Route {
-	if len(c.Routes) > 0 {
-		return c.Routes
+	if len(c.Routes) == 0 {
+		return []Route{{Database: AnyDatabase, Upstream: c.Upstream, Pool: c.Pool, Pinning: &c.Pinning}}
 	}
-	return []Route{{Database: AnyDatabase, Upstream: c.Upstream, Pool: c.Pool}}
+	out := make([]Route, len(c.Routes))
+	for i, r := range c.Routes {
+		if r.Pinning == nil {
+			r.Pinning = &c.Pinning
+		}
+		out[i] = r
+	}
+	return out
 }
 
 // Validate reports why the config cannot be used, if it cannot.
@@ -199,14 +211,17 @@ func (c Config) Validate() error {
 	if c.MaxReplicationClients < 0 {
 		return fmt.Errorf("pgproxy: MaxReplicationClients must not be negative, got %d", c.MaxReplicationClients)
 	}
+	if err := c.Pinning.validate(); err != nil {
+		return err
+	}
 	return c.Pool.Validate()
 }
 
 // sameListeners reports whether next differs from c only in what Reload may
 // change: the routes and the client credentials.
 func (c Config) sameListeners(next Config) bool {
-	c.Upstream, c.Routes, c.Pool, c.Userlist, c.AuthLookup, c.AuthQuery = "", nil, pooling.Config{}, "", "", ""
-	next.Upstream, next.Routes, next.Pool, next.Userlist, next.AuthLookup, next.AuthQuery = "", nil, pooling.Config{}, "", "", ""
+	c.Upstream, c.Routes, c.Pool, c.Userlist, c.AuthLookup, c.AuthQuery, c.Pinning = "", nil, pooling.Config{}, "", "", "", Pinning{}
+	next.Upstream, next.Routes, next.Pool, next.Userlist, next.AuthLookup, next.AuthQuery, next.Pinning = "", nil, pooling.Config{}, "", "", "", Pinning{}
 	return c.Listen == next.Listen && c.ListenUnix == next.ListenUnix && c.MaxClients == next.MaxClients &&
 		c.MaxPreparedStatements == next.MaxPreparedStatements && c.MaxReplicationClients == next.MaxReplicationClients &&
 		c.TLSCert == next.TLSCert && c.TLSKey == next.TLSKey

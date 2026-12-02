@@ -180,6 +180,7 @@ func (p *Proxy) route(routes []Route, current *routing) (*routing, []*pool, erro
 	kept := make(map[*pool]bool)
 	for _, r := range routes {
 		if old := current.find(r); old != nil {
+			old.repin(r)
 			kept[old] = true
 			table.add(r.key(), old)
 			continue
@@ -578,7 +579,7 @@ func (p *Proxy) endReplication(pl *pool, target *backend) {
 // adopt hands an authenticated client to the event loop. pinned, when not nil,
 // is a dedicated server connection the session holds for its whole life; if
 // adopt fails it is still the caller's to close.
-func (p *Proxy) adopt(conn net.Conn, key cancelKey, early []byte, pinned *backend, pl *pool) error {
+func (p *Proxy) adopt(conn net.Conn, key cancelKey, early []byte, pinned *backend, pl *pool, who clientIdentity) error {
 	if p.closing.Load() {
 		return errClosing
 	}
@@ -589,10 +590,16 @@ func (p *Proxy) adopt(conn net.Conn, key cancelKey, early []byte, pinned *backen
 	}
 
 	s := &session{
-		proxy:      p,
-		pool:       pl,
-		key:        key,
-		statements: statements{limit: p.config.MaxPreparedStatements},
+		proxy:       p,
+		pool:        pl,
+		key:         key,
+		statements:  statements{limit: p.config.MaxPreparedStatements},
+		user:        who.user,
+		application: who.application,
+		address:     who.address,
+	}
+	if rule, ok := pl.pins.current().always(who.user, who.application); ok {
+		s.always = rule.String()
 	}
 	s.client.fd = fd
 	s.client.owner.Store(s)
@@ -747,7 +754,18 @@ func (p *Proxy) RouteStats() []RouteStat {
 	pools := p.connectionPools()
 	out := make([]RouteStat, len(pools))
 	for i, pl := range pools {
-		out[i] = RouteStat{Database: pl.database, User: pl.user, Stat: pl.core.Stat(), Waiting: int(pl.waiters.count.Load())}
+		out[i] = RouteStat{Database: pl.database, User: pl.user, Stat: pl.core.Stat(), Waiting: int(pl.waiters.count.Load()),
+			Pinned: int(pl.pins.count.Load()), MaxPinned: int(pl.pinLimit()), PinsRefused: pl.pins.refused.Load()}
+	}
+	return out
+}
+
+// Pinned reports the clients holding a server connection between
+// transactions for the session state on it, across every route.
+func (p *Proxy) Pinned() []PinnedClient {
+	var out []PinnedClient
+	for _, pl := range p.connectionPools() {
+		out = append(out, pl.pins.list()...)
 	}
 	return out
 }

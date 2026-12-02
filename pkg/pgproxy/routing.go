@@ -47,7 +47,7 @@ func (r *routing) find(route Route) *pool {
 	if r == nil {
 		return nil
 	}
-	if pl := r.byKey[route.key()]; pl != nil && pl.route == route {
+	if pl := r.byKey[route.key()]; pl != nil && pl.route.sameServer(route) {
 		return pl
 	}
 	return nil
