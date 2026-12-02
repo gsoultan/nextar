@@ -521,7 +521,7 @@ func TestCDCOmitsUnchangedToastedColumns(t *testing.T) {
 // A consumer replaying downstream needs to know which changes were committed
 // together, so it can apply them atomically rather than one row at a time.
 // Event.Transaction is that grouping, and on PostgreSQL it is genuinely distinct
-// from Position: Position names the record, Transaction names the commit.
+// from Position: Position says where to resume, Transaction names the commit.
 func TestCDCGroupsChangesByTransaction(t *testing.T) {
 	f := newCDCFixture(t)
 	subscriber := f.subscribe(t)
@@ -566,10 +566,13 @@ func TestCDCGroupsChangesByTransaction(t *testing.T) {
 		t.Errorf("the fourth change reports the same transaction as the batch, but it was committed separately")
 	}
 
-	// Position names the record, Transaction names the commit; on PostgreSQL
-	// three changes in one transaction have three positions and one transaction.
-	if events[0].Position == events[1].Position {
-		t.Error("two changes in one transaction share a Position; it should name the record")
+	// Position is where to resume to see the change again, which on PostgreSQL
+	// is a transaction boundary: the changes before a transaction's last resume
+	// from the commit before it, and the last from its own commit, past which
+	// nothing of the batch comes back.
+	if events[0].Position != events[1].Position || events[1].Position == events[2].Position {
+		t.Errorf("batch positions %q, %q, %q; want the first two equal and the last past them",
+			events[0].Position, events[1].Position, events[2].Position)
 	}
 }
 
@@ -662,4 +665,69 @@ func TestCDCConfirmsPastInterleavedTransactions(t *testing.T) {
 	}
 	t.Fatalf("slot is retaining %d bytes of WAL after the publication went quiet, want under %d - "+
 		"the confirmed position stopped advancing after interleaved transactions", lag, caughtUp)
+}
+
+// A restart must deliver every transaction the consumer did not finish.
+//
+// Each change used to confirm the end of its own record, its start plus the
+// length of the decoded message. That is not a WAL position: a large value
+// compresses in the WAL but not in the message, so the confirmed position ran
+// ahead of the WAL, and the server skipped, on the next start, a transaction
+// that began before it and committed after. Here the late transaction writes
+// first and commits only once the stream has confirmed the big one.
+func TestCDCRestartDeliversATransactionThatCommittedAfterTheConfirmedOne(t *testing.T) {
+	f := newCDCFixture(t)
+	subscriber := f.subscribe(t)
+	ctx := t.Context()
+
+	stream, err := subscriber.Subscribe(ctx)
+	if err != nil {
+		t.Fatalf("Subscribe() = %v", err)
+	}
+	received := make(chan cdc.Event, 4)
+	go func() {
+		for event := range stream.All() {
+			received <- event
+		}
+	}()
+	time.Sleep(500 * time.Millisecond)
+
+	held, err := f.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("Acquire() = %v", err)
+	}
+	defer held.Release()
+	late, err := held.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin() = %v", err)
+	}
+	if _, err := late.Exec(ctx, fmt.Sprintf("INSERT INTO %s (email) VALUES ('late')", f.table)); err != nil {
+		t.Fatalf("INSERT in the late transaction = %v", err)
+	}
+	if _, err := f.pool.Exec(ctx, fmt.Sprintf("INSERT INTO %s (email) VALUES (repeat('x', 200000))", f.table)); err != nil {
+		t.Fatalf("INSERT of the big value = %v", err)
+	}
+	select {
+	case <-received:
+	case <-time.After(20 * time.Second):
+		t.Fatal("timed out waiting for the big change")
+	}
+	// The loop body has returned once the consumer asks for more, and Close
+	// confirms what it finished.
+	time.Sleep(200 * time.Millisecond)
+	if err := stream.Close(); err != nil {
+		t.Fatalf("Close() = %v", err)
+	}
+	if err := late.Commit(ctx); err != nil {
+		t.Fatalf("Commit() of the late transaction = %v", err)
+	}
+
+	resumed, err := subscriber.Subscribe(ctx)
+	if err != nil {
+		t.Fatalf("Subscribe() again = %v", err)
+	}
+	got := emailsOf(collect(t, resumed, 1, 10*time.Second))
+	if !slices.Contains(got, "late") {
+		t.Fatalf("after a restart the stream delivered %v; the late transaction was skipped", got)
+	}
 }

@@ -118,6 +118,18 @@ func (p *Postgres) SubscribeFrom(ctx context.Context, after cdc.Position) (cdc.E
 		}
 	}
 
+	// Events before the stream's first commit resume from where it starts.
+	// Starting from 0 means from the slot's confirmed position, which is
+	// therefore what they carry.
+	resume := start
+	if resume == 0 {
+		confirmed, _, err := p.slotConfirmed(ctx)
+		if err != nil {
+			return nil, err
+		}
+		resume = confirmed
+	}
+
 	conn, err := p.dialReplication(ctx)
 	if err != nil {
 		return nil, err
@@ -127,7 +139,7 @@ func (p *Postgres) SubscribeFrom(ctx context.Context, after cdc.Position) (cdc.E
 		return nil, err
 	}
 
-	stream := newEventStream(ctx, conn, p.config, p.releaseStream)
+	stream := newEventStream(ctx, conn, p.config, resume, p.releaseStream)
 	p.stream = stream
 	p.streaming = true
 	return stream, nil

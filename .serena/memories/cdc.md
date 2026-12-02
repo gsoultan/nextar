@@ -27,7 +27,8 @@ the third made it obvious, because every source names the *commit* rather than t
 record: PostgreSQL the Begin message's FinalLSN, MySQL the position that only
 advances at commit, SQL Server the `__$start_lsn` its rows already share. On MySQL
 and SQL Server it therefore equals `Position`; on PostgreSQL it does not, because
-there `Position` is per record.
+there `Position` is the commit *before* the transaction (the commit's own end on
+its last change).
 
 **`Event.Timestamp`** is the source's commit time, the same on every change from
 one transaction. PostgreSQL takes it from the Begin message, MySQL and SQL Server
@@ -41,9 +42,21 @@ PostgreSQL formats its own as `0/1A2B3C4D` — the same text psql shows — and 
 the numeric LSN internally for confirm arithmetic (`pendingEvent` carries both,
 so the reader never parses back text it just formatted).
 
+**PostgreSQL confirms only commit ends.** A change's own record position is never
+safe to confirm: pgoutput sends transactions in commit order, and the server
+skips on restart every transaction whose commit lies before `confirmed_flush_lsn`.
+The reader holds back each transaction's last change until its Commit and sends
+it with `lsn` = the Commit's `TransactionEndLSN` (which equals that XLogData's
+start); every other change has `lsn` 0. An empty transaction confirms at once if
+drained, else via a `marker` pendingEvent `All()` does not yield. `Position` is
+the previous commit's end (the stream's start, or the slot's confirmed position,
+before the first commit), and the commit's own end on a transaction's last change.
+The old `record.End()` (start + decoded length) lost transactions on restart:
+`TestCDCRestartDeliversATransactionThatCommittedAfterTheConfirmedOne`.
+
 **The resume contract:** resuming starts *at or before* the change a position came
 from, never after. A resumed stream may repeat, never skips. Proven both ways —
-PostgreSQL replays the last event, MySQL replays the whole transaction — so a
+PostgreSQL and MySQL both replay the whole transaction — so a
 consumer needing exactly-once needs its own idempotency.
 
 **`Stream.SubscribeFrom(ctx, Position)`** exists because PostgreSQL remembers
@@ -110,7 +123,7 @@ connection is never touched from two goroutines.
 
 Two monotonic positions, advanced via `advance()` (CAS loop):
 
-- `received` — highest LSN off the wire (XLogData and keepalive `ServerWALEnd`).
+- `received` — highest LSN off the wire (XLogData start and keepalive `ServerWALEnd`).
 - `flushed` — what the consumer finished. Set by `All()` *after* `yield` returns.
   This is `confirmed_flush_lsn`, i.e. what releases WAL. At-least-once delivery.
 
@@ -118,7 +131,8 @@ Two event counters, `pushed` (incremented by `emit` **before** the channel send)
 `acked` (incremented by `All()` after advancing `flushed`).
 
 `catchUp(serverEnd)` advances `flushed` to the server's WAL end only when
-`len(events)==0 && acked==pushed`. Without it the position only ever moves on a
+`len(events)==0 && acked==pushed` and no transaction is arriving (`inTx`, or a
+change held for its Commit): mid-transaction the server's end is past the commit. Without it the position only ever moves on a
 row change, so a quiet publication pins every WAL segment written since the last
 event and eventually fills the primary's disk.
 
