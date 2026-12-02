@@ -52,52 +52,116 @@ func changeMessage(op byte, relation uint32) []byte {
 	return append(out, '1', 'n')
 }
 
-// Every change carries two positions that must not be confused: its own
-// record's end, which is what is confirmed to the server, and its
-// transaction's commit LSN, which is the same for the whole transaction.
-func TestDecodeRecordFollowsATransaction(t *testing.T) {
-	t.Parallel()
+func commitMessage(end uint64) []byte {
+	out := binary.BigEndian.AppendUint64([]byte{'C', 0}, end-0x28)
+	out = binary.BigEndian.AppendUint64(out, end)
+	return binary.BigEndian.AppendUint64(out, 0)
+}
 
-	decoder := replication.NewDecoder()
-	at := time.Date(2026, 8, 8, 12, 0, 0, 0, time.UTC)
-	for _, record := range [][]byte{beginMessage(0x1_0000_00FF, at), relationMessage(7, "public", "users", "id", "email")} {
-		if _, ok, err := decodeRecord(record, decoder, 0); ok || err != nil {
-			t.Fatalf("decodeRecord(%q) = %v, %v; want no event", record[0], ok, err)
+// readerAt is a stream as the reader goroutine sees it, started from start.
+func readerAt(start uint64) (*pgEventStream, *replication.Decoder) {
+	return &pgEventStream{events: make(chan pendingEvent, 4), lastCommit: start}, replication.NewDecoder()
+}
+
+// feed decodes records in order and returns the events they make ready.
+func feed(t *testing.T, s *pgEventStream, decoder *replication.Decoder, records ...[]byte) []pendingEvent {
+	t.Helper()
+	var ready []pendingEvent
+	for _, record := range records {
+		pending, ok, err := s.decode(record, decoder)
+		if err != nil {
+			t.Fatalf("decode(%q) = %v", record[0], err)
+		}
+		if ok {
+			ready = append(ready, pending)
 		}
 	}
+	return ready
+}
 
-	pending, ok, err := decodeRecord(changeMessage('I', 7), decoder, 0x1_0000_0100)
-	if err != nil || !ok {
-		t.Fatalf("decodeRecord(insert) = %v, %v", ok, err)
+// Only a commit's end may be confirmed. Each change used to carry its own
+// record's end as the position to confirm, and pgoutput sends transactions in
+// commit order: once two interleaved, confirming the first one's changes made
+// the server skip the second on the next start, though it was never
+// delivered. Now a change carries nothing to confirm except the last of its
+// transaction, which waits for the Commit and carries the commit's end.
+func TestDecodeConfirmsOnlyAtCommit(t *testing.T) {
+	t.Parallel()
+
+	s, decoder := readerAt(0x50)
+	at := time.Date(2026, 8, 8, 12, 0, 0, 0, time.UTC)
+	ready := feed(t, s, decoder, beginMessage(0x1_0000_00FF, at), relationMessage(7, "public", "users", "id", "email"), changeMessage('I', 7))
+	if len(ready) != 0 || !s.inTx || !s.hasHeld {
+		t.Fatalf("one change in: ready %d, inTx %v, held %v; want the change held", len(ready), s.inTx, s.hasHeld)
 	}
-	event := pending.event
-	if event.Op != cdc.OpInsert || event.Schema != "public" || event.Table != "users" {
-		t.Errorf("event = %v %s.%s", event.Op, event.Schema, event.Table)
+	ready = feed(t, s, decoder, changeMessage('U', 7))
+	if len(ready) != 1 || ready[0].lsn != 0 || ready[0].event.Op != cdc.OpInsert || ready[0].event.Position != "0/50" {
+		t.Fatalf("second change in: %+v; want the first, confirming nothing, resuming at the start", ready)
 	}
-	if event.Transaction != "1/FF" || event.Position != "1/100" || pending.lsn != 0x1_0000_0100 {
-		t.Errorf("positions = %s, %s, %d", event.Transaction, event.Position, pending.lsn)
+	ready = feed(t, s, decoder, commitMessage(0x1_0000_0200))
+	if len(ready) != 1 || ready[0].lsn != 0x1_0000_0200 || ready[0].event.Op != cdc.OpUpdate || ready[0].event.Position != "1/200" {
+		t.Fatalf("commit in: %+v; want the last change carrying the commit's end", ready)
 	}
-	if !event.Timestamp.Equal(at) {
-		t.Errorf("Timestamp = %s, want %s", event.Timestamp, at)
+	event := ready[0].event
+	if event.Transaction != "1/FF" || !event.Timestamp.Equal(at) || s.inTx || s.hasHeld {
+		t.Errorf("Transaction %s, Timestamp %s, inTx %v, held %v", event.Transaction, event.Timestamp, s.inTx, s.hasHeld)
 	}
-	if v, present := event.After["email"]; !present || v != nil || event.After["id"] != "1" {
-		t.Errorf("After = %v", event.After)
+	// The next transaction's changes resume from this commit.
+	ready = feed(t, s, decoder, beginMessage(0x1_0000_0300, at), changeMessage('D', 7), changeMessage('I', 7))
+	if len(ready) != 1 || ready[0].event.Position != "1/200" || ready[0].lsn != 0 {
+		t.Fatalf("next transaction: %+v", ready)
 	}
 }
 
-func TestDecodeRecordMapsEveryOperation(t *testing.T) {
+// A transaction with nothing for the consumer still moves the confirmed
+// position: at once when nothing is in flight, or by a marker the consumer
+// never sees, in order after what is.
+func TestEmptyTransactionConfirmsInOrder(t *testing.T) {
 	t.Parallel()
 
-	decoder := replication.NewDecoder()
-	_, _, _ = decodeRecord(relationMessage(7, "public", "users", "id", "email"), decoder, 0)
+	s, decoder := readerAt(0)
+	if ready := feed(t, s, decoder, beginMessage(0x100, time.Now()), commitMessage(0x200)); len(ready) != 0 || s.flushed.Load() != 0x200 {
+		t.Fatalf("drained: ready %v, flushed %x; want flushed 200 at once", ready, s.flushed.Load())
+	}
+	s.pushed.Store(1)
+	ready := feed(t, s, decoder, beginMessage(0x300, time.Now()), commitMessage(0x400))
+	if len(ready) != 1 || !ready[0].marker || ready[0].lsn != 0x400 || s.flushed.Load() != 0x200 {
+		t.Fatalf("in flight: ready %+v, flushed %x; want a marker for 400", ready, s.flushed.Load())
+	}
+}
+
+// A keepalive between a Begin and its Commit reports a server end past that
+// commit. Confirming it there would skip the transaction's held-back change.
+func TestCatchUpWaitsForATransactionStillArriving(t *testing.T) {
+	t.Parallel()
+
+	s, decoder := readerAt(0)
+	feed(t, s, decoder, relationMessage(7, "public", "users", "id", "email"), beginMessage(0x100, time.Now()))
+	s.catchUp(0x900)
+	if s.flushed.Load() != 0 {
+		t.Fatalf("flushed %x mid-transaction", s.flushed.Load())
+	}
+	feed(t, s, decoder, changeMessage('I', 7))
+	s.inTx = false // even were the Begin missed, a held change still blocks it
+	s.catchUp(0x900)
+	if s.flushed.Load() != 0 {
+		t.Fatalf("flushed %x with a change held", s.flushed.Load())
+	}
+}
+
+func TestDecodeMapsEveryOperation(t *testing.T) {
+	t.Parallel()
+
 	for op, want := range map[byte]cdc.Op{'I': cdc.OpInsert, 'U': cdc.OpUpdate, 'D': cdc.OpDelete} {
-		pending, ok, err := decodeRecord(changeMessage(op, 7), decoder, 1)
-		if err != nil || !ok || pending.event.Op != want {
-			t.Errorf("%c: event = %v, %v, %v; want %v", op, pending.event.Op, ok, err, want)
+		s, decoder := readerAt(0)
+		ready := feed(t, s, decoder, relationMessage(7, "public", "users", "id", "email"), changeMessage(op, 7), commitMessage(0x100))
+		if len(ready) != 1 || ready[0].event.Op != want {
+			t.Errorf("%c: %+v; want %v", op, ready, want)
 		}
 	}
-	if _, ok, err := decodeRecord(changeMessage('I', 9), decoder, 1); ok || err != nil {
-		t.Errorf("unknown relation: %v, %v; want skipped", ok, err)
+	s, decoder := readerAt(0)
+	if ready := feed(t, s, decoder, changeMessage('I', 9)); len(ready) != 0 || s.hasHeld {
+		t.Errorf("unknown relation: %+v; want skipped", ready)
 	}
 }
 
@@ -123,9 +187,10 @@ func FuzzDecodeRecord(f *testing.F) {
 	f.Add(beginMessage(1, time.Now()))
 	f.Add(relationMessage(7, "public", "users", "id", "email"))
 	f.Add(changeMessage('U', 7))
+	f.Add(commitMessage(0x100))
 	f.Fuzz(func(t *testing.T, record []byte) {
-		decoder := replication.NewDecoder()
-		_, _, _ = decodeRecord(relationMessage(7, "public", "users", "id", "email"), decoder, 0)
-		_, _, _ = decodeRecord(record, decoder, 1)
+		s, decoder := readerAt(0)
+		_, _, _ = s.decode(relationMessage(7, "public", "users", "id", "email"), decoder)
+		_, _, _ = s.decode(record, decoder)
 	})
 }

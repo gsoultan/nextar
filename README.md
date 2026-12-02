@@ -497,6 +497,12 @@ Positions are opaque and vendor-specific: never compare two from different vendo
 assume they sort lexically. Passing one vendor's position to another's `SubscribeFrom` is refused
 rather than coerced.
 
+On PostgreSQL a position is a transaction boundary: every change of a transaction
+but the last carries the end of the commit before it, and the last carries its own
+commit's end. Resuming from a change therefore replays its whole transaction, and
+the stream confirms to the server only commit ends, after the transaction's last
+change has been handled.
+
 PostgreSQL additionally refuses `SubscribeFrom` with a position behind the slot's
 confirmed position (`ErrPositionBehindSlot`), because the server would silently
 clamp to the slot and serve a stream with a hole in it.

@@ -51,6 +51,27 @@ type pgEventStream struct {
 	pushed atomic.Uint64
 	acked  atomic.Uint64
 
+	// The reader goroutine alone touches these.
+	//
+	// A change's own WAL position is never safe to confirm: pgoutput sends
+	// transactions in commit order, so a transaction that began earlier can
+	// still follow, and the server skips on restart every transaction whose
+	// commit lies before the confirmed position. Only a commit's end is safe,
+	// once everything before it is handled. So the last change of each
+	// transaction is held back until its Commit arrives, and goes out carrying
+	// the commit's end; every other change carries nothing to confirm.
+	//
+	// inTx is true between a Begin and its Commit, when catchUp must not
+	// confirm the server's end past a transaction still arriving. held is the
+	// change waiting for its Commit. lastCommit is the end of the last commit
+	// read, or the position the stream started from: resuming there replays
+	// the transaction a held-back change belongs to, which is what its
+	// Position promises.
+	inTx       bool
+	held       pendingEvent
+	hasHeld    bool
+	lastCommit uint64
+
 	mu  sync.Mutex
 	err error
 
@@ -69,20 +90,25 @@ var _ cdc.EventStream = (*pgEventStream)(nil)
 // PostgreSQL retains WAL behind an unconfirmed position, so a consumer that
 // stops draining this stream grows the primary's disk rather than losing data —
 // the opposite of the failure mode on a source with an expiring log.
-func newEventStream(parent context.Context, conn *wire.Conn, config Config, onClose func()) *pgEventStream {
+//
+// start is the position replication starts from, the slot's confirmed
+// position when the caller named none; the events before the stream's first
+// commit carry it as their Position.
+func newEventStream(parent context.Context, conn *wire.Conn, config Config, start uint64, onClose func()) *pgEventStream {
 	// The stream outlives the call that created it, so it is detached from the
 	// caller's context: cancelling Subscribe's context must not tear down a stream
 	// that is already handed over. Close is the way to stop it.
 	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
 
 	s := &pgEventStream{
-		conn:     conn,
-		ctx:      ctx,
-		cancel:   cancel,
-		events:   make(chan pendingEvent, config.Buffer),
-		interval: config.StandbyInterval,
-		onClose:  onClose,
-		done:     make(chan struct{}),
+		conn:       conn,
+		ctx:        ctx,
+		cancel:     cancel,
+		events:     make(chan pendingEvent, config.Buffer),
+		interval:   config.StandbyInterval,
+		lastCommit: start,
+		onClose:    onClose,
+		done:       make(chan struct{}),
 	}
 
 	go s.run()
@@ -102,7 +128,7 @@ func (s *pgEventStream) All() iter.Seq[cdc.Event] {
 		defer func() { _ = s.Close() }()
 
 		for pending := range s.events {
-			if !yield(pending.event) {
+			if !pending.marker && !yield(pending.event) {
 				return
 			}
 			// The position first, then the count: catchUp reads the count and
@@ -259,10 +285,12 @@ func (s *pgEventStream) handleXLogData(data []byte, decoder *replication.Decoder
 		s.setErr(err)
 		return false
 	}
-	end := uint64(record.End())
-	advance(&s.received, end)
+	// A record's start is a WAL position the server has sent. The start plus
+	// the length of the decoded message, once used here, is not a position at
+	// all, and confirming it skipped transactions on the next start.
+	advance(&s.received, uint64(record.Start))
 
-	pending, ok, err := decodeRecord(record.Data, decoder, end)
+	ready, ok, err := s.decode(record.Data, decoder)
 	if err != nil {
 		s.setErr(err)
 		return false
@@ -270,33 +298,68 @@ func (s *pgEventStream) handleXLogData(data []byte, decoder *replication.Decoder
 	if !ok {
 		return true
 	}
-	return s.emit(pending, ticker)
+	return s.emit(ready, ticker)
 }
 
-// decodeRecord decodes one pgoutput message. It reports whether the message was
-// a row change, which is the only kind that becomes an event; Begin and
-// Relation update the decoder's state, and COMMIT, ORIGIN, TYPE, TRUNCATE and
-// friends carry no row change. Their positions are confirmed by catchUp once
-// the pipeline drains.
-func decodeRecord(record []byte, decoder *replication.Decoder, end uint64) (pendingEvent, bool, error) {
+// decode decodes one pgoutput message and reports the event, if any, that is
+// now ready to hand over: the change held back before this one, or at a
+// Commit the transaction's last change, carrying the commit's end to confirm.
+func (s *pgEventStream) decode(record []byte, decoder *replication.Decoder) (pendingEvent, bool, error) {
+	if len(record) > 0 {
+		switch record[0] {
+		case 'B':
+			s.inTx = true
+		case 'C':
+			message, err := replication.ParseMessage(record, false)
+			if err != nil {
+				return pendingEvent{}, false, err
+			}
+			return s.commit(uint64(message.(*replication.CommitMessage).TransactionEndLSN))
+		}
+	}
 	change, ok, err := decoder.Decode(record)
 	if err != nil || !ok {
 		return pendingEvent{}, false, err
 	}
-	return pendingEvent{event: toEvent(change, end), lsn: end}, true, nil
+	ready, had := s.held, s.hasHeld
+	s.held, s.hasHeld = pendingEvent{event: toEvent(change, s.lastCommit)}, true
+	return ready, had, nil
 }
 
-// toEvent is a decoded change as a cdc.Event. Position is the end of the
-// change's own record; Transaction is its transaction's commit LSN, the same
-// for every change in it.
-func toEvent(change replication.Change, end uint64) cdc.Event {
+// commit ends a transaction whose commit record ends at end. Its last change
+// goes out carrying that end. A transaction with nothing for the consumer
+// confirms its end at once when nothing is in flight, and otherwise sends a
+// marker that confirms it in order, after the events before it.
+func (s *pgEventStream) commit(end uint64) (pendingEvent, bool, error) {
+	s.inTx = false
+	s.lastCommit = end
+	if s.hasHeld {
+		last := s.held
+		s.held, s.hasHeld = pendingEvent{}, false
+		last.lsn = end
+		last.event.Position = position(end)
+		return last, true, nil
+	}
+	if s.drained() {
+		advance(&s.flushed, end)
+		return pendingEvent{}, false, nil
+	}
+	return pendingEvent{lsn: end, marker: true}, true, nil
+}
+
+// toEvent is a decoded change as a cdc.Event. Position is where to resume to
+// see it again: the end of the commit before its transaction, until decode
+// learns the change is its transaction's last and moves it to that
+// transaction's own commit end. Transaction is its transaction's commit LSN,
+// the same for every change in it.
+func toEvent(change replication.Change, resume uint64) cdc.Event {
 	return cdc.Event{
 		Op:          toOp(change.Op),
 		Schema:      change.Relation.Namespace,
 		Table:       change.Relation.Name,
 		Before:      change.Before,
 		After:       change.After,
-		Position:    position(end),
+		Position:    position(resume),
 		Timestamp:   change.Transaction.Committed,
 		Transaction: position(uint64(change.Transaction.FinalLSN)),
 	}
@@ -347,14 +410,19 @@ func (s *pgEventStream) emit(pending pendingEvent, ticker *time.Ticker) bool {
 // a maximum instead would be worse: with a lower-positioned event still inside
 // the consumer's loop body the two would match, and confirming the server's end
 // would skip that event's transaction on restart.
+//
+// Nor while a transaction is arriving: the server's end is then past its
+// commit, and its last change, held back for that commit, is not yet pushed.
 func (s *pgEventStream) catchUp(serverEnd uint64) {
-	if len(s.events) != 0 {
-		return
-	}
-	if s.acked.Load() != s.pushed.Load() {
+	if s.inTx || s.hasHeld || !s.drained() {
 		return
 	}
 	advance(&s.flushed, serverEnd)
+}
+
+// drained reports whether the consumer has finished every event handed over.
+func (s *pgEventStream) drained() bool {
+	return len(s.events) == 0 && s.acked.Load() == s.pushed.Load()
 }
 
 // sendStatus confirms the stream's position to the server. It reports whether to
