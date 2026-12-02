@@ -29,6 +29,9 @@ import (
 type session struct {
 	proxy *Proxy
 
+	// pool is the route this session was sent to, for its whole life.
+	pool *pool
+
 	mu sync.Mutex
 
 	// worker is whichever worker is serving the session right now, and nil
@@ -658,7 +661,7 @@ func (s *session) settle() bool {
 // acquire attaches a backend, or queues the session for one. It reports whether
 // the session now holds a backend.
 func (s *session) acquire() bool {
-	core := s.proxy.core
+	core := s.pool.core
 
 	if handle, ok := core.TryAcquire(); ok {
 		s.attach(handle)
@@ -667,7 +670,7 @@ func (s *session) acquire() bool {
 
 	s.queued = true
 	s.waiting.Store(true)
-	s.proxy.waiters.push(s)
+	s.pool.waiters.push(s)
 
 	// Looked for again now that the session is visibly waiting. A connection
 	// released between the first attempt and the push was released to an empty
@@ -679,11 +682,11 @@ func (s *session) acquire() bool {
 			return true
 		}
 		// Someone else is already granting this session a connection.
-		s.proxy.restore(handle, s.worker)
+		s.pool.restore(handle, s.worker)
 		return false
 	}
 
-	s.proxy.grow()
+	s.pool.grow()
 	return false
 }
 
@@ -705,7 +708,7 @@ func (s *session) attach(handle pooling.Handle[*backend]) {
 func (s *session) granted(handle pooling.Handle[*backend]) {
 	s.queued = false
 	if s.closed {
-		s.proxy.restore(handle, s.worker)
+		s.pool.restore(handle, s.worker)
 		return
 	}
 	s.attach(handle)
@@ -747,13 +750,13 @@ func (s *session) release() {
 		target.delist(s.proxy.poller)
 		s.proxy.background(func() {
 			handle.Release()
-			s.proxy.handoff(nil)
+			s.pool.handoff(nil)
 		})
 		return
 	}
 
 	handle.Release()
-	s.proxy.handoff(s.worker)
+	s.pool.handoff(s.worker)
 }
 
 // discard closes a pinned backend. It was never the pool's, so there is nobody
@@ -765,7 +768,7 @@ func (s *session) discard() {
 
 	target.sock.reset(s.worker)
 	target.sock.owner.Store(nil)
-	s.proxy.endReplication(target)
+	s.proxy.endReplication(s.pool, target)
 }
 
 // close ends the session. It is idempotent.
@@ -815,7 +818,7 @@ func (s *session) cancel() {
 
 	s.cancels++
 	s.proxy.background(func() {
-		s.proxy.sendCancel(pid, secret)
+		s.pool.sendCancel(pid, secret)
 		// If the workers have gone they took the session with them, and there
 		// is nothing left to unpin.
 		s.proxy.post(func(w *worker) { w.serve(s, s.cancelled) })

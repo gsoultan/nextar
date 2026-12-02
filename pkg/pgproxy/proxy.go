@@ -56,16 +56,24 @@ type cancelKey struct {
 // the same pooling.Core every gpool vendor runs on.
 type Proxy struct {
 	config Config
-	core   *pooling.Core[*backend]
-	driver *backendDriver
-	users  userlist
 	tls    *tls.Config
+
+	// routing is the routes in force and users the client credentials. Both
+	// are swapped whole by Reload, and read without a lock.
+	routing atomic.Pointer[routing]
+	users   atomic.Pointer[userlist]
+
+	// reloading serialises Reload. live is every pool not yet closed, routed
+	// or retired, so that Close can find the ones a session still holds.
+	reloading sync.Mutex
+	live      map[*pool]struct{}
 
 	// decoy authenticates nobody. It gives an unknown username the same work and
 	// the same timing as a known one.
 	decoy verifier
 
 	listener net.Listener
+	unix     net.Listener
 	clients  chan struct{}
 
 	// poller is the readiness source every worker waits on, and socks is how a
@@ -73,7 +81,11 @@ type Proxy struct {
 	poller  *poller
 	socks   *sockTable
 	workers sync.WaitGroup
-	started bool
+
+	// started says the workers are running. starting serialises bringing them
+	// up with Close, which may come while Serve is still doing it.
+	starting sync.Mutex
+	started  bool
 
 	// reserve is how a parked worker is called in, parked counts the ones that
 	// could be, and halt releases them all when the proxy stops.
@@ -91,11 +103,6 @@ type Proxy struct {
 	wakeR       int
 	wakeW       int
 	stopping    atomic.Bool
-
-	// waiters is the sessions queued for a backend, and growing counts the
-	// goroutines currently dialing one for them.
-	waiters waiters
-	growing atomic.Int32
 
 	// replicating counts the dedicated connections held by replication clients,
 	// which are outside the pool and so outside its accounting.
@@ -126,40 +133,133 @@ func New(config Config) (*Proxy, error) {
 		return nil, err
 	}
 
-	// Parsed once, here, so that a bad connection string stops the proxy from
-	// starting instead of failing every dial.
-	upstream, err := parseUpstream(config.Upstream)
-	if err != nil {
-		return nil, err
-	}
-
-	socks := newSockTable(descriptorLimit())
-	driver := &backendDriver{upstream: upstream, maxPrepared: config.MaxPreparedStatements, socks: socks}
-	core, err := pooling.New(driver, config.Pool)
-	if err != nil {
-		return nil, err
-	}
-
 	tlsConfig, err := clientTLS(config)
 	if err != nil {
-		core.Close()
 		return nil, err
 	}
 
 	ctx, stop := context.WithCancel(context.Background())
-	return &Proxy{
+	p := &Proxy{
 		config:   config,
-		core:     core,
-		driver:   driver,
-		users:    users,
 		tls:      tlsConfig,
+		live:     make(map[*pool]struct{}),
 		decoy:    decoy,
-		socks:    socks,
+		socks:    newSockTable(descriptorLimit()),
 		clients:  make(chan struct{}, config.MaxClients),
 		sessions: make(map[cancelKey]*session),
 		ctx:      ctx,
 		stop:     stop,
-	}, nil
+	}
+	p.users.Store(&users)
+
+	// Each upstream is parsed here, so that a bad connection string stops the
+	// proxy from starting instead of failing every dial.
+	table, _, err := p.route(config.routes(), nil)
+	if err != nil {
+		stop()
+		return nil, err
+	}
+	p.routing.Store(table)
+	return p, nil
+}
+
+// route builds the routing for routes, reusing a pool of current whose route is
+// unchanged. It reports the pools of current it did not reuse, which the caller
+// retires once the new routing is in force. On error nothing it opened is left.
+func (p *Proxy) route(routes []Route, current *routing) (*routing, []*pool, error) {
+	table := &routing{byKey: make(map[routeKey]*pool, len(routes))}
+	kept := make(map[*pool]bool)
+	for _, r := range routes {
+		if old := current.find(r); old != nil {
+			kept[old] = true
+			table.add(r.key(), old)
+			continue
+		}
+		pl, err := newPool(p, r)
+		if err != nil {
+			for _, opened := range table.pools {
+				if !kept[opened] {
+					opened.core.Close()
+				}
+			}
+			return nil, nil, err
+		}
+		table.add(r.key(), pl)
+	}
+
+	p.mu.Lock()
+	for _, pl := range table.pools {
+		p.live[pl] = struct{}{}
+	}
+	p.mu.Unlock()
+
+	var dropped []*pool
+	if current != nil {
+		for _, pl := range current.pools {
+			if !kept[pl] {
+				dropped = append(dropped, pl)
+			}
+		}
+	}
+	return table, dropped, nil
+}
+
+// forget removes a closed pool from the set Close shuts.
+func (p *Proxy) forget(pl *pool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.live, pl)
+}
+
+// Reload applies a new configuration without dropping a connected client. It
+// changes the routes (Upstream, Routes, Pool) and re-reads the Userlist;
+// anything else needs a restart, and a config that changes it is refused.
+//
+// A route that is unchanged keeps its pool and its open connections. A route
+// that changed, or went, is retired: clients already on it finish there, and
+// new clients take the new route. A client the new routes do not serve is
+// refused from its next connection on.
+func (p *Proxy) Reload(next Config) error {
+	next = next.WithDefaults()
+	if err := next.Validate(); err != nil {
+		return err
+	}
+	if !p.config.sameListeners(next) {
+		return errors.New("pgproxy: Reload changes the routes and the userlist only; restart to change anything else")
+	}
+	users, err := loadUserlist(next.Userlist)
+	if err != nil {
+		return err
+	}
+
+	p.reloading.Lock()
+	defer p.reloading.Unlock()
+	if p.closing.Load() {
+		return errClosing
+	}
+	table, dropped, err := p.route(next.routes(), p.routing.Load())
+	if err != nil {
+		return err
+	}
+	p.routing.Store(table)
+	p.users.Store(&users)
+	p.config.Upstream, p.config.Routes, p.config.Pool, p.config.Userlist = next.Upstream, next.Routes, next.Pool, next.Userlist
+	for _, pl := range dropped {
+		pl.retire()
+	}
+	return nil
+}
+
+// enter finds the pool for a client and counts the client in. Nil means no route
+// serves it. A pool retired between the lookup and the count is passed over
+// for whatever the routing says now.
+func (p *Proxy) enter(database, user string) *pool {
+	for {
+		pl := p.routing.Load().lookup(database, user)
+		if pl == nil || pl.enter() {
+			return pl
+		}
+	}
 }
 
 // Listen binds the listening socket, so a caller can learn the address before
@@ -168,6 +268,14 @@ func (p *Proxy) Listen() error {
 	listener, err := net.Listen("tcp", p.config.Listen)
 	if err != nil {
 		return err
+	}
+	if p.config.ListenUnix != "" {
+		unix, err := listenUnix(p.config.ListenUnix)
+		if err != nil {
+			_ = listener.Close()
+			return err
+		}
+		p.unix = unix
 	}
 	p.listener = listener
 	return nil
@@ -188,10 +296,22 @@ func (p *Proxy) Serve() error {
 	if err := p.startWorkers(); err != nil {
 		return err
 	}
-	p.warm(p.ctx)
+	if p.closing.Load() {
+		return nil
+	}
+	for _, pl := range p.routing.Load().pools {
+		pl.warm(p.ctx)
+	}
+	if p.unix != nil {
+		p.wg.Go(func() { _ = p.acceptFrom(p.unix) })
+	}
+	return p.acceptFrom(p.listener)
+}
 
+// acceptFrom accepts clients from one listener until Close.
+func (p *Proxy) acceptFrom(listener net.Listener) error {
 	for {
-		conn, err := p.listener.Accept()
+		conn, err := listener.Accept()
 		if err != nil {
 			if p.closing.Load() {
 				return nil
@@ -236,9 +356,12 @@ func (p *Proxy) accept(conn net.Conn) {
 	})
 }
 
-// startWorkers brings up the poller and one worker per core. It is idempotent.
+// startWorkers brings up the poller and one worker per core. It is idempotent,
+// and does nothing once Close has begun.
 func (p *Proxy) startWorkers() error {
-	if p.started {
+	p.starting.Lock()
+	defer p.starting.Unlock()
+	if p.started || p.closing.Load() {
 		return nil
 	}
 
@@ -360,7 +483,7 @@ func (p *Proxy) drainInbox(w *worker) {
 //
 // The count is taken before dialing so that a burst of clients cannot open more
 // connections than the bound while their dials are still in flight.
-func (p *Proxy) replicate(ctx context.Context, mode string) (*backend, error) {
+func (p *Proxy) replicate(ctx context.Context, pl *pool, mode string) (*backend, error) {
 	limit := int32(p.config.MaxReplicationClients)
 	if limit == 0 {
 		return nil, errReplicationDisabled
@@ -373,7 +496,7 @@ func (p *Proxy) replicate(ctx context.Context, mode string) (*backend, error) {
 	ctx, cancel := context.WithTimeout(ctx, replicationDialTimeout)
 	defer cancel()
 
-	target, err := p.driver.Replicate(ctx, mode)
+	target, err := pl.driver.Replicate(ctx, mode)
 	if err != nil {
 		p.replicating.Add(-1)
 		// The cause is not wrapped: a dial error can quote the connection
@@ -384,15 +507,15 @@ func (p *Proxy) replicate(ctx context.Context, mode string) (*backend, error) {
 }
 
 // endReplication closes a dedicated connection and gives its place back.
-func (p *Proxy) endReplication(target *backend) {
-	_ = p.driver.Close(context.Background(), target)
+func (p *Proxy) endReplication(pl *pool, target *backend) {
+	_ = pl.driver.Close(context.Background(), target)
 	p.replicating.Add(-1)
 }
 
 // adopt hands an authenticated client to the event loop. pinned, when not nil,
 // is a dedicated server connection the session holds for its whole life; if
 // adopt fails it is still the caller's to close.
-func (p *Proxy) adopt(conn net.Conn, key cancelKey, early []byte, pinned *backend) error {
+func (p *Proxy) adopt(conn net.Conn, key cancelKey, early []byte, pinned *backend, pl *pool) error {
 	if p.closing.Load() {
 		return errClosing
 	}
@@ -404,6 +527,7 @@ func (p *Proxy) adopt(conn net.Conn, key cancelKey, early []byte, pinned *backen
 
 	s := &session{
 		proxy:      p,
+		pool:       pl,
 		key:        key,
 		statements: statements{limit: p.config.MaxPreparedStatements},
 	}
@@ -470,6 +594,7 @@ func (p *Proxy) adopt(conn net.Conn, key cancelKey, early []byte, pinned *backen
 // departed is called by a session as it closes.
 func (p *Proxy) departed(s *session) {
 	p.unregister(s)
+	s.pool.leave()
 	<-p.clients
 }
 
@@ -477,29 +602,6 @@ func (p *Proxy) departed(s *session) {
 // waits for at shutdown.
 func (p *Proxy) background(work func()) {
 	p.wg.Go(work)
-}
-
-// handoff offers a just-released backend to the longest-waiting session.
-//
-// from is the worker doing the releasing, or nil off a worker. A worker delivers
-// the connection itself as soon as it has finished with the session that
-// released it, so on the path every query takes there is no wake-up and no
-// thread switch between one client finishing and the next one starting.
-func (p *Proxy) handoff(from *worker) {
-	for !p.waiters.empty() {
-		handle, ok := p.core.TryAcquire()
-		if !ok {
-			p.grow()
-			return
-		}
-		if s := p.waiters.pop(); s != nil {
-			p.grant(s, handle, from)
-			return
-		}
-		// Everyone queued had already left. Returned rather than kept, and the
-		// queue looked at again in case someone joined in the meantime.
-		handle.Release()
-	}
 }
 
 // grant gives a checked-out backend to a session that was waiting for one.
@@ -517,75 +619,6 @@ func (p *Proxy) grant(s *session, handle pooling.Handle[*backend], from *worker)
 	if !delivered {
 		handle.Release()
 	}
-}
-
-// restore returns a backend that turned out not to be needed, and passes it on.
-func (p *Proxy) restore(handle pooling.Handle[*backend], from *worker) {
-	handle.Release()
-	p.handoff(from)
-}
-
-// grow dials another backend for the sessions that are waiting, if the pool has
-// room for one.
-//
-// A waiter is normally served by the next release. That only works when there is
-// a next release: a pool that has not yet opened its connections, or has just
-// lost them, has nothing to release, and the engine only dials from Acquire —
-// which blocks, and so cannot be called from a worker.
-func (p *Proxy) grow() {
-	limit := p.core.MaxConns()
-	if p.core.Stat().TotalConnections() >= limit {
-		return
-	}
-	if p.growing.Add(1) > limit {
-		p.growing.Add(-1)
-		return
-	}
-	p.background(p.dial)
-}
-
-// dial acquires backends the blocking way on behalf of queued sessions, for as
-// long as there are sessions queued and room to grow.
-func (p *Proxy) dial() {
-	defer func() {
-		p.growing.Add(-1)
-		// Someone may have queued and been turned away by the limit on dialers
-		// in the instant this one decided to stop.
-		if !p.waiters.empty() && !p.closing.Load() {
-			p.handoff(nil)
-		}
-	}()
-
-	for !p.waiters.empty() && !p.closing.Load() {
-		handle, err := p.core.Acquire(p.ctx)
-		s := p.waiters.pop()
-
-		switch {
-		case err != nil && s != nil:
-			// One failed dial answers one waiter. The rest each get their own
-			// attempt, so a server that comes back mid-queue serves whoever is
-			// still waiting.
-			p.post(func(w *worker) { w.serve(s, s.refused) })
-		case err != nil:
-			return
-		case s == nil:
-			handle.Release()
-		default:
-			p.grant(s, handle, nil)
-		}
-
-		if p.core.Stat().TotalConnections() >= p.core.MaxConns() {
-			return
-		}
-	}
-}
-
-// sendCancel asks the server to cancel whatever the backend with this key is
-// running.
-func (p *Proxy) sendCancel(pid uint32, secret []byte) {
-	ctx, done := context.WithTimeout(p.ctx, cancelTimeout)
-	defer done()
-	_ = p.driver.cancel(ctx, pid, secret)
 }
 
 // refuse tells a client the proxy is full, in the protocol's own terms, so it
@@ -629,52 +662,31 @@ func (p *Proxy) cancel(pid uint32, secret string) {
 	target.mu.Unlock()
 }
 
-// parameters reports the server settings replayed to clients during startup.
-func (p *Proxy) parameters() map[string]string {
-	if statuses := p.driver.params.Load(); statuses != nil {
-		return *statuses
-	}
-	return nil
-}
-
-// warm opens one backend and immediately lets it go, so the server's settings
-// are known before any client is told about them.
-//
-// Those settings are captured from a real connection rather than invented, which
-// leaves nothing to say until the pool has opened one. A client that connected
-// first was handed an empty set — survivable over the extended protocol, and
-// refused outright by pgx's simple protocol, which will not run without
-// standard_conforming_strings.
-//
-// Best effort, and bounded: a proxy started before its server must still start,
-// and a server that is unreachable now may not be later. Whoever finds the set
-// still empty asks again.
-func (p *Proxy) warm(ctx context.Context) {
-	if p.parameters() != nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(ctx, warmTimeout)
-	defer cancel()
-
-	handle, err := p.core.Acquire(ctx)
-	if err != nil {
-		return
-	}
-	handle.Release()
-
-	// Released outside a session, so nobody else will offer it to the queue.
-	p.handoff(nil)
-}
-
 // upgrade wraps a client connection in TLS.
 func (p *Proxy) upgrade(conn net.Conn) *tls.Conn {
 	return tls.Server(conn, p.tls)
 }
 
-// Stat reports the pool behind the proxy: real PostgreSQL connections, not
-// clients.
+// Stat reports the pools behind the proxy, every route's added together: real
+// PostgreSQL connections, not clients. RouteStats has them one by one.
 func (p *Proxy) Stat() gpool.Stat {
-	return p.core.Stat()
+	pools := p.routing.Load().pools
+	stats := make(sumStat, len(pools))
+	for i, pl := range pools {
+		stats[i] = pl.core.Stat()
+	}
+	return stats
+}
+
+// RouteStats reports each route's pool and its queue, in the order the routes
+// were given.
+func (p *Proxy) RouteStats() []RouteStat {
+	pools := p.routing.Load().pools
+	out := make([]RouteStat, len(pools))
+	for i, pl := range pools {
+		out[i] = RouteStat{Database: pl.route.Database, User: pl.route.User, Stat: pl.core.Stat(), Waiting: int(pl.waiters.count.Load())}
+	}
+	return out
 }
 
 // Clients reports how many client sessions are currently connected.
@@ -686,7 +698,11 @@ func (p *Proxy) Clients() int {
 // connection: in a transaction, with every pooled connection busy. A number
 // that stays above zero is the sign MaxConns is too low for the load.
 func (p *Proxy) Waiting() int {
-	return int(p.waiters.count.Load())
+	waiting := 0
+	for _, pl := range p.routing.Load().pools {
+		waiting += int(pl.waiters.count.Load())
+	}
+	return waiting
 }
 
 // Close stops accepting, ends every session, and drains the pool. It is
@@ -700,13 +716,33 @@ func (p *Proxy) Close() {
 	if p.listener != nil {
 		_ = p.listener.Close()
 	}
+	if p.unix != nil {
+		_ = p.unix.Close()
+	}
 
-	if p.started {
+	// Under the lock, so a Serve still starting has either finished, and is
+	// shut down here, or will see closing and not start at all.
+	p.starting.Lock()
+	started := p.started
+	p.starting.Unlock()
+	if started {
 		p.shutdown()
 	}
 
 	p.wg.Wait()
-	p.core.Close()
+
+	// Serialised with Reload, which may be opening pools of its own.
+	p.reloading.Lock()
+	defer p.reloading.Unlock()
+	p.mu.Lock()
+	open := make([]*pool, 0, len(p.live))
+	for pl := range p.live {
+		open = append(open, pl)
+	}
+	p.mu.Unlock()
+	for _, pl := range open {
+		pl.close()
+	}
 }
 
 // clientTLS builds the TLS configuration for the client side, if one was asked for.

@@ -280,3 +280,19 @@ able to make the proxy open server connections.
 
 SQL polling (`pg_logical_slot_get_changes`) needs none of this: it is one
 statement and pools like any other. See `mem:cdc`.
+
+## Routes, and what a session holds on to
+
+A `Route` is a database (and optionally a user) mapped to an upstream and a
+`pool` of its own: core, driver, waiters, dialers. The `routing` is one
+immutable value behind an atomic pointer; `Reload` builds a new one and swaps it
+whole, reusing the `*pool` of any route that is identical. A session keeps the
+pool it was routed to for its whole life — handoff, grow, restore and cancel all
+go through `s.pool`, never through the proxy — so a reload never moves a
+connected client. A replaced pool is retired and closes when its session count
+reaches zero; `enter` re-checks `retired` after counting in, and the handshake
+looks the route up again if it lost that race. The database a client asks for is
+only known after authentication, so the userlist stays proxy-wide.
+
+`Close` reads `started` under `starting`, the same lock `startWorkers` holds:
+Close can come while Serve is still bringing the workers up.

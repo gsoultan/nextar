@@ -754,6 +754,31 @@ socket calls per query, which is why neither is several times cheaper than the
 other. See `examples/gpoolproxy/README.md` for the method, the design, and the
 caveats; the tests and benchmarks live with the code in `pkg/pgproxy`.
 
+### Several databases on one port
+
+A PgBouncer usually serves several databases, and some users, from one port. So
+does the proxy: give `Config.Routes` instead of `Config.Upstream`, one `Route`
+per database (and optionally per user within it), each with its own upstream and
+its own pool. A client is routed by the database in its startup packet — exact
+database and user first, then the database, then `pgproxy.AnyDatabase` (`"*"`) —
+and one asking for a database no route serves is refused with `3D000`, as
+PostgreSQL would. Each route keeps its own backends, so one saturated database
+cannot take another's. `Stat` sums every route; `RouteStats` reports each.
+`Upstream` alone still works as before: one route that serves every database
+name.
+
+`Config.ListenUnix` also serves a unix socket, so clients that reached PgBouncer
+at `/var/run/postgresql/.s.PGSQL.6432` reach the proxy at the same path. A
+socket file left by a stopped process is taken over; one something still answers
+on is refused, and a file that is not a socket is never removed.
+
+`Proxy.Reload` swaps in new routes and a new userlist without dropping anyone. A
+route that did not change keeps its pool and its open backends. A client already
+on a route that was removed or changed stays where it is until it disconnects,
+and that pool closes when its last client leaves; new clients follow the new
+routes. Listeners, TLS and client limits are fixed for a proxy's life, and a
+reload that changes them is refused.
+
 ## 🐬 MySQL and MariaDB
 
 MariaDB speaks the MySQL wire protocol, so one implementation serves both; the two
