@@ -175,6 +175,12 @@ func (s *statements) find(name []byte) ([]byte, bool) {
 	return held.message, true
 }
 
+// clear forgets every statement, for a connection whose statements the server
+// has just deallocated.
+func (s *statements) clear() {
+	s.byName = nil
+}
+
 func (s *statements) len() int {
 	return len(s.byName)
 }

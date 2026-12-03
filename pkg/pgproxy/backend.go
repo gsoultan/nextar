@@ -54,6 +54,10 @@ type backend struct {
 	listed bool
 
 	broken atomic.Bool
+
+	// tainted says a pinned session left session state on the connection,
+	// which a DISCARD ALL clears before anyone else has it.
+	tainted atomic.Bool
 }
 
 // fail marks the connection unusable. Anything that interrupts the protocol
@@ -66,7 +70,7 @@ func (b *backend) fail() {
 // dirty reports whether returning this connection to the pool will cost I/O: a
 // rollback if a transaction was left open, a close if it is broken.
 func (b *backend) dirty() bool {
-	return b.broken.Load() || b.txStatus != txIdle
+	return b.broken.Load() || b.txStatus != txIdle || b.tainted.Load()
 }
 
 // enlist registers the connection with the poller, if it is not already.
@@ -115,6 +119,30 @@ func (b *backend) rollback(ctx context.Context) error {
 	if err := b.drainToReady(); err != nil {
 		return err
 	}
+	return b.setNonblocking()
+}
+
+// discard clears every kind of session state with DISCARD ALL, which is also
+// every prepared statement: the record of them is cleared with it, so none is
+// taken for present on the server that is not.
+func (b *backend) discard(ctx context.Context) error {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(defaultCleanupTimeout)
+	}
+	if err := b.setBlocking(time.Until(deadline)); err != nil {
+		return err
+	}
+	if err := writeAll(b.sock.fd, simpleQuery("DISCARD ALL")); err != nil {
+		return err
+	}
+	if err := b.drainToReady(); err != nil {
+		return err
+	}
+	if b.prepared != nil {
+		b.prepared.clear()
+	}
+	b.tainted.Store(false)
 	return b.setNonblocking()
 }
 

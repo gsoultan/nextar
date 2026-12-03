@@ -64,6 +64,10 @@ type handshake struct {
 	// route to sign in to the server with.
 	keys *scramKeys
 
+	// who is the client as it named itself at startup, for Pinning.Always and
+	// for Proxy.Pinned.
+	who clientIdentity
+
 	ctx  context.Context
 	stop context.CancelFunc
 }
@@ -98,7 +102,7 @@ func (s *handshake) serve() bool {
 	// A client is entitled to send its first query without waiting to be asked,
 	// so whatever is already in the read buffer travels with the connection.
 	early, _ := s.reader.Peek(s.reader.Buffered())
-	if err := s.proxy.adopt(s.conn, s.key, early, s.pinned, s.pool); err != nil {
+	if err := s.proxy.adopt(s.conn, s.key, early, s.pinned, s.pool, s.who); err != nil {
 		s.abandon()
 		return false
 	}
@@ -166,6 +170,7 @@ func (s *handshake) startup() error {
 				}
 			}
 			user := parameterOf(body, "user")
+			s.who = clientIdentity{user: user, application: parameterOf(body, "application_name"), address: s.conn.RemoteAddr().String()}
 			if err := s.authenticate(user); err != nil {
 				return err
 			}

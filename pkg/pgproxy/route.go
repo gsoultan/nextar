@@ -52,6 +52,9 @@ type Route struct {
 
 	// Pool configures this route's pool. MaxConns is per route.
 	Pool pooling.Config
+
+	// Pinning, when set, replaces Config.Pinning for this route.
+	Pinning *Pinning
 }
 
 // routeKey is what a route is found by.
@@ -81,5 +84,25 @@ func (r Route) validate() error {
 	if r.Upstream == "" {
 		return fmt.Errorf("pgproxy: the route for %q needs an Upstream", r.Database)
 	}
+	if r.Pinning != nil {
+		if err := r.Pinning.validate(); err != nil {
+			return err
+		}
+	}
 	return r.Pool.Validate()
+}
+
+// sameServer reports whether two routes run the same pool: everything but the
+// pinning, which a running pool takes on as it is.
+func (r Route) sameServer(o Route) bool {
+	return r.Database == o.Database && r.User == o.User && r.Upstream == o.Upstream &&
+		r.ClientLogin == o.ClientLogin && r.Pool == o.Pool
+}
+
+// pinning is the route's pinning, or none for a route made by hand.
+func (r Route) pinning() Pinning {
+	if r.Pinning == nil {
+		return Pinning{}
+	}
+	return *r.Pinning
 }

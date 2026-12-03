@@ -99,6 +99,38 @@ type session struct {
 	// stream has no transaction boundary to hand the connection on at.
 	pinned bool
 
+	// user, application and address are the client as it named itself.
+	user        string
+	application string
+	address     string
+
+	// pin holds the pool's backend between transactions while the client has
+	// session state on it (Pinning), and pinInfo is what Proxy.Pinned reports
+	// of it. always is the Pinning.Always rule that pins this client at its
+	// first statement, if one does.
+	pin     *pin
+	pinInfo *PinnedClient
+	always  string
+
+	// scan reads a Query too large to hold whole as it passes, while
+	// scanning says one is.
+	scan     scanner
+	scanning bool
+
+	// refusing says a Parse was refused at the pinning cap: the rest of its
+	// batch is dropped, as the server drops a failed batch, and its Sync is
+	// replaced by the refusal. skipping is how much of a dropped message has
+	// still to arrive.
+	refusing bool
+	skipping int
+
+	// probing says the proxy's own question is on the backend, whose answer
+	// the proxy reads rather than relays; probeState is the count it reported
+	// and probeFailed whether it failed.
+	probing     bool
+	probeState  int64
+	probeFailed bool
+
 	scheduled bool
 	closed    bool
 }
@@ -244,13 +276,27 @@ func (s *session) feedClient(data []byte) []byte {
 	}
 
 	for at < len(data) {
+		if s.skipping > 0 {
+			if !flush() {
+				return nil
+			}
+			step := min(s.skipping, len(data)-at)
+			at += step
+			s.skipping -= step
+			sent = at
+			continue
+		}
 		if client.pass > 0 {
 			step := min(client.pass, len(data)-at)
+			if s.scanning {
+				s.scan.feed(data[at : at+step])
+			}
 			at += step
 			if client.pass -= step; client.pass == 0 {
 				if !flush() {
 					return nil
 				}
+				s.scanned()
 				s.settle()
 			}
 			continue
@@ -287,6 +333,30 @@ func (s *session) feedClient(data []byte) []byte {
 			return nil
 		}
 
+		if s.refusing && kind != msgSync {
+			// The rest of a batch whose Parse was refused: the server would
+			// skip it after its error, and so the proxy does.
+			if !flush() {
+				return nil
+			}
+			step := min(total, len(data)-at)
+			at += step
+			s.skipping = total - step
+			sent = at
+			continue
+		}
+		if s.refusing || (watches(kind) && whole && s.pool.pinningOn()) {
+			taken, ok := s.screen(kind, data[at:at+total], flush)
+			if !ok {
+				return nil
+			}
+			if taken {
+				at += total
+				sent = at
+				continue
+			}
+		}
+
 		if namesStatement(kind) {
 			// Anything injected is queued behind the run sent so far and ahead
 			// of this message, which joins the next run.
@@ -297,8 +367,17 @@ func (s *session) feedClient(data []byte) []byte {
 			at += total
 		} else {
 			step := min(total, len(data)-at)
+			if kind == msgQuery && s.pool.pinningOn() {
+				// Too large to hold: read as it passes, and acted on once it
+				// has, when refusing it is no longer possible.
+				s.scanning = true
+				s.scan.feed(data[at+headerSize : at+step])
+			}
 			at += step
 			client.pass = total - step
+			if client.pass == 0 {
+				s.scanned()
+			}
 		}
 
 		switch {
@@ -586,6 +665,27 @@ func (s *session) feedBackend(source *backend, data []byte) []byte {
 		}
 		total := 1 + length
 
+		// The answer to the proxy's own question about session state is the
+		// proxy's. A notification is the client's whenever it comes.
+		if s.probing && kind != msgNotificationResponse {
+			if len(data)-at < total {
+				break
+			}
+			if !flush() {
+				return nil
+			}
+			message := data[at : at+total]
+			at += total
+			sent = at
+			if s.probeReply(kind, message) {
+				s.probed(message[headerSize])
+				if s.settle() {
+					return nil
+				}
+			}
+			continue
+		}
+
 		// A completion for a Parse or Close this proxy injected is not the
 		// client's to see: it is counting replies to its own messages.
 		if s.answered(kind) {
@@ -616,7 +716,9 @@ func (s *session) feedBackend(source *backend, data []byte) []byte {
 			}
 			// Anything after the ReadyForQuery that ends the transaction has no
 			// one to go to once the backend is handed on, so it cannot be.
-			if at < len(data) && s.atBoundary() {
+			// A pinned client's backend stays its own, and may have more to
+			// say to it, such as a notification.
+			if at < len(data) && s.pin == nil && s.atBoundary() {
 				source.fail()
 			}
 			if s.settle() {
@@ -652,6 +754,12 @@ func (s *session) atBoundary() bool {
 // transaction boundary, and reports whether it did.
 func (s *session) settle() bool {
 	if s.backend == nil || s.pinned || s.cancels > 0 || !s.atBoundary() {
+		return false
+	}
+	if s.pin != nil {
+		if s.pin.check {
+			s.startProbe()
+		}
 		return false
 	}
 	s.release()
@@ -785,6 +893,12 @@ func (s *session) close() {
 	if s.pinned && s.backend != nil {
 		s.discard()
 	}
+	if s.pin != nil {
+		if s.backend != nil {
+			s.backend.taint()
+		}
+		s.unpin()
+	}
 
 	if s.backend != nil {
 		// A client that left in the middle of an exchange leaves the backend's
@@ -829,4 +943,57 @@ func (s *session) cancel() {
 func (s *session) cancelled() {
 	s.cancels--
 	s.settle()
+}
+
+// screen reads a whole Query or Parse before it is sent, or answers the Sync
+// of a batch whose Parse was refused. It reports whether it took the message, sending a
+// refusal in its place, and false for ok if the session failed.
+func (s *session) screen(kind byte, message []byte, before func() bool) (taken, ok bool) {
+	if s.refusing {
+		// The refused batch's Sync: the refusal goes in its place.
+		s.refusing = false
+		return true, s.refuse(before)
+	}
+
+	refusable := kind == msgQuery || !s.open
+	if !s.inspect(kind, message, refusable) {
+		return false, true
+	}
+	if kind == msgParse {
+		// The refusal waits for the batch's Sync, as the server's error would.
+		if !before() {
+			return false, false
+		}
+		s.refusing = true
+		return true, true
+	}
+	return true, s.refuse(before)
+}
+
+// refuse sends the refusal in place of the message that ends a transaction
+// unit, and counts it as one.
+func (s *session) refuse(before func() bool) bool {
+	if !before() {
+		return false
+	}
+	if err := s.backend.sock.send(s.worker, refusal(s.pool.pinLimit())); err != nil {
+		s.fault(&s.backend.sock)
+		return false
+	}
+	s.owe(owed{})
+	s.pending++
+	s.open = false
+	return true
+}
+
+// scanned acts on a large Query once all of it has been read and sent.
+func (s *session) scanned() {
+	if !s.scanning {
+		return
+	}
+	s.scanning = false
+	found := s.scan.finish()
+	if s.backend != nil && s.pool.pinningOn() {
+		s.apply(found, false)
+	}
 }

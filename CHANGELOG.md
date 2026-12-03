@@ -26,6 +26,27 @@ reason and the migration.
 
 ## [Unreleased]
 
+### Changed
+
+- `pgproxy.Proxy.Reload` resizes a route's pool in place when only
+  `Pool.MaxConns` changed and the new size is within `Pool.MaxConnsLimit`.
+  Before, it replaced the pool, so connected clients stayed on the old size and
+  a second set of backends opened beside the first.
+
+### Added
+
+- `pgproxy.Pinning` (`Config.Pinning`, `Route.Pinning`): session pinning in a
+  transaction-mode pool. A statement that leaves session state (a session
+  advisory lock, `LISTEN`, `SET`, `set_config`, a temporary table, a cursor
+  `WITH HOLD`, SQL `PREPARE`) keeps its client on its server connection until a
+  probe finds the state cleared; a client that leaves pinned has its connection
+  reset with `DISCARD ALL`. `MaxPinned` caps it, refusing with `53300`;
+  `Always` pins by user or `application_name`. On by default; `Off` disables.
+  `Proxy.Pinned` lists pinned clients, and `RouteStats` gains `Pinned`,
+  `MaxPinned` and `PinsRefused`. `Reload` applies a new policy live.
+- CI runs the pgproxy tests against PostgreSQL 14 through 19 with a real
+  server. They had only ever run without one in CI, where they skip.
+
 ### Added
 
 - `pgproxy.Route` and `Config.Routes`: several databases, and users within them,

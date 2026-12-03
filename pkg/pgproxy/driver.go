@@ -124,7 +124,7 @@ func (d *backendDriver) Dead(b *backend) bool {
 // The common release — a client that ran its statement and got its
 // ReadyForQuery('I') — does no I/O and builds no deadline context.
 func (d *backendDriver) NeedsCleanup(b *backend) bool {
-	return b.txStatus != txIdle
+	return b.txStatus != txIdle || b.tainted.Load()
 }
 
 // Recyclable rolls back whatever the previous client left open.
@@ -133,10 +133,22 @@ func (d *backendDriver) NeedsCleanup(b *backend) bool {
 // mid-transaction must not hand the next one its locks, its snapshot, or a
 // session that rejects every statement with 25P02. Rolling back costs one round
 // trip; discarding the connection costs a full reconnect and a server backend.
+//
+// A connection a pinned session left is also reset with DISCARD ALL: its
+// advisory locks, listens, settings, temporary tables and held cursors are that
+// session's, and must not be the next one's.
 func (d *backendDriver) Recyclable(ctx context.Context, b *backend) bool {
-	if err := b.rollback(ctx); err != nil {
-		b.fail()
-		return false
+	if b.txStatus != txIdle {
+		if err := b.rollback(ctx); err != nil {
+			b.fail()
+			return false
+		}
+	}
+	if b.tainted.Load() {
+		if err := b.discard(ctx); err != nil {
+			b.fail()
+			return false
+		}
 	}
 	return true
 }
