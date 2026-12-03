@@ -547,7 +547,7 @@ func (p *Proxy) drainInbox(w *worker) {
 //
 // The count is taken before dialing so that a burst of clients cannot open more
 // connections than the bound while their dials are still in flight.
-func (p *Proxy) replicate(ctx context.Context, pl *pool, mode string) (*backend, error) {
+func (p *Proxy) replicate(ctx context.Context, pl *pool, mode, name string) (*backend, error) {
 	limit := int32(p.config.MaxReplicationClients)
 	if limit == 0 {
 		return nil, errReplicationDisabled
@@ -560,7 +560,7 @@ func (p *Proxy) replicate(ctx context.Context, pl *pool, mode string) (*backend,
 	ctx, cancel := context.WithTimeout(ctx, replicationDialTimeout)
 	defer cancel()
 
-	target, err := pl.driver.Replicate(ctx, mode)
+	target, err := pl.driver.Replicate(ctx, mode, name)
 	if err != nil {
 		p.replicating.Add(-1)
 		// The cause is not wrapped: a dial error can quote the connection

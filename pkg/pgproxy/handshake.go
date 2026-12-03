@@ -186,7 +186,7 @@ func (s *handshake) startup() error {
 			// Only after authentication: an unauthenticated peer must not be
 			// able to make the proxy dial the server.
 			if mode, wanted := replicationMode(parameterOf(body, "replication")); wanted {
-				if s.pinned, err = s.proxy.replicate(s.ctx, s.pool, mode); err != nil {
+				if s.pinned, err = s.proxy.replicate(s.ctx, s.pool, mode, parameterOf(body, "application_name")); err != nil {
 					return err
 				}
 			}

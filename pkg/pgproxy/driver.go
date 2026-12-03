@@ -50,8 +50,16 @@ func (d *backendDriver) Connect(ctx context.Context) (*backend, error) {
 // mode is the client's own replication parameter, passed through: "database"
 // for logical replication, a boolean for physical. The server decides what it
 // allows, as it would have had the client connected directly.
-func (d *backendDriver) Replicate(ctx context.Context, mode string) (*backend, error) {
-	return d.dial(ctx, [2]string{"replication", mode})
+//
+// name is the client's application_name, passed through when it sent one, so
+// the walsender carries it in pg_stat_activity and pg_stat_replication. A CDC
+// consumer reads it there to tell its own slot holder from someone else's.
+func (d *backendDriver) Replicate(ctx context.Context, mode, name string) (*backend, error) {
+	settings := [][2]string{{"replication", mode}}
+	if name != "" {
+		settings = append(settings, [2]string{"application_name", name})
+	}
+	return d.dial(ctx, settings...)
 }
 
 func (d *backendDriver) dial(ctx context.Context, extra ...[2]string) (*backend, error) {
