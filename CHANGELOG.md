@@ -50,6 +50,13 @@ reason and the migration.
 
 - `Proxy.Close` called while `Serve` was still starting its workers was a data
   race, and could leave the workers running.
+- A replication client's walsender ran under the proxy's own `application_name`,
+  because the dedicated connection was dialed with the upstream's settings and
+  the `replication` parameter alone. The client's `application_name` is now
+  passed through, so a CDC consumer that recognises its own slot holder by name
+  (Hermod does, to reclaim a slot after a crash) finds it. A setting the
+  connection carries itself now replaces the connection string's in the startup
+  packet, rather than both being sent.
 
 ## [1.2.0] - 2026-11-30
 

@@ -225,3 +225,39 @@ func TestLogicalChangesCanBePolledInTransactionMode(t *testing.T) {
 	}
 	t.Fatalf("insert not among the polled changes: %q", changes)
 }
+
+// TestReplicationClientKeepsItsApplicationName is a regression test.
+//
+// The dedicated connection used to be dialed with the upstream's settings and
+// the replication parameter alone, so the walsender ran under the proxy's own
+// application_name. A CDC consumer that names its walsender — Hermod does, to
+// recognise its own orphan holding a slot after a crash and reclaim it — then
+// found a stranger's name on the slot, backed off, and waited out
+// wal_sender_timeout instead of resuming.
+func TestReplicationClientKeepsItsApplicationName(t *testing.T) {
+	requireLogical(t)
+
+	url := startProxyWith(t, func(c *Config) {
+		c.MaxReplicationClients = 1
+		c.Pool = pooling.Config{MaxConns: 1}
+	})
+
+	const name = "gpoolproxy-test-walsender"
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	stream, err := dialClient(ctx, url, [2]string{"replication", "database"}, [2]string{"application_name", name})
+	if err != nil {
+		t.Fatalf("replication connect = %v", err)
+	}
+	defer stream.close()
+
+	observer := connect(t, upstreamURL(t, observerName))
+	count, err := observer.number(
+		"SELECT count(*)::int FROM pg_stat_activity WHERE backend_type = 'walsender' AND application_name = $1", name)
+	if err != nil {
+		t.Fatalf("count walsenders = %v", err)
+	}
+	if count != 1 {
+		t.Errorf("walsenders named %q = %d, want 1", name, count)
+	}
+}

@@ -158,14 +158,29 @@ func (l *login) startupMessage(extra [][2]string) []byte {
 	for _, pair := range [][2]string{{"user", l.target.user}, {"database", l.target.database}} {
 		body = append(append(body, terminated(pair[0])...), terminated(pair[1])...)
 	}
-	for _, settings := range [][][2]string{l.target.settings, extra} {
-		for _, pair := range settings {
+	// A setting this connection carries itself replaces the connection
+	// string's: sent twice, which one the server keeps would be up to it.
+	for _, pair := range l.target.settings {
+		if !hasSetting(extra, pair[0]) {
 			body = append(append(body, terminated(pair[0])...), terminated(pair[1])...)
 		}
+	}
+	for _, pair := range extra {
+		body = append(append(body, terminated(pair[0])...), terminated(pair[1])...)
 	}
 	body = append(body, 0)
 
 	return append(binary.BigEndian.AppendUint32(nil, uint32(len(body)+4)), body...)
+}
+
+// hasSetting reports whether settings names key.
+func hasSetting(settings [][2]string, key string) bool {
+	for _, pair := range settings {
+		if pair[0] == key {
+			return true
+		}
+	}
+	return false
 }
 
 // receive reads one typed message.

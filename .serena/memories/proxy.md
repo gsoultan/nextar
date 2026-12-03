@@ -278,6 +278,11 @@ quote the connection string, and the refusal goes to a client.
 The dial happens only after SCRAM succeeds. An unauthenticated peer must not be
 able to make the proxy open server connections.
 
+The client's `application_name` is carried onto the dedicated connection
+(`backendDriver.Replicate`), overriding the upstream's. CDC consumers identify
+their own walsender by it in `pg_stat_activity`; without it a restarted
+consumer sees a stranger holding its slot and waits out `wal_sender_timeout`.
+
 SQL polling (`pg_logical_slot_get_changes`) needs none of this: it is one
 statement and pools like any other. See `mem:cdc`.
 

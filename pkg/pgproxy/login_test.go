@@ -380,3 +380,21 @@ func TestLoginIsInterruptedByItsContext(t *testing.T) {
 		t.Errorf("connect() took %v to notice its context had ended", waited)
 	}
 }
+
+// TestLoginStartupPacketLetsAConnectionsOwnSettingWin covers a setting both the
+// connection string and the connection itself carry. Sending the key twice
+// leaves which one the server keeps to the order it applies them in; the
+// connection's own is the one meant, so it is the only one sent.
+func TestLoginStartupPacketLetsAConnectionsOwnSettingWin(t *testing.T) {
+	target, err := parseUpstream("postgres://app:pw@db.example:6000/orders?application_name=proxy&sslmode=disable&search_path=s")
+	if err != nil {
+		t.Fatalf("parseUpstream() = %v", err)
+	}
+	packet := (&login{target: target, version: protocolVersion30}).startupMessage(
+		[][2]string{{"replication", "database"}, {"application_name", "client"}})
+
+	want := "user\x00app\x00database\x00orders\x00search_path\x00s\x00replication\x00database\x00application_name\x00client\x00\x00"
+	if got := string(packet[8:]); got != want {
+		t.Errorf("parameters = %q\nwant         %q", got, want)
+	}
+}
