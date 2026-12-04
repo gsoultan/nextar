@@ -170,7 +170,20 @@ size rather than into a 4 KiB spare — waiting clients each holding a spare was
 the live heap is about a kilobyte per client and steady state allocates almost
 nothing, so the headroom was pure resident memory.
 
-## Measured against PgBouncer 1.22.0
+## Measured against PgBouncer, PgCat and Odyssey
+
+`examples/gpoolproxy/bench/run.sh` starts PgBouncer 1.22.0, PgCat 1.3.0, Odyssey
+1.5.3 and gpoolproxy against one PostgreSQL with matched settings (transaction
+mode, pool 16, prepared statements tracked), optionally TLS on both legs, and
+interleaves passes. On 4 shared vCPUs gpoolproxy is first on q/s, p50, p99 and CPU
+per query at 1 to 3,000 clients, plain and TLS; PgBouncer is up to 2 MiB lighter
+in the clear. Report RSS from the first pass only: a process keeps its peak, so
+later passes report the 3,000-client figure in every row. Odyssey verifies the
+server certificate even under `tls "require"`, so it needs `tls_ca_file`.
+PgBouncer refuses to run as root and needs `listen_backlog` raised, or 3,000
+simultaneous connects leave some unaccepted and the benchmark waits forever.
+
+## Measured against PgBouncer 1.22.0 (earlier, before TLS moved onto the loop)
 
 4 vCPUs shared by PostgreSQL 16, the generator and the proxy; transaction mode,
 pool 16 both sides; median of three interleaved passes. Queries per second,
