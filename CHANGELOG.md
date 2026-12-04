@@ -28,6 +28,18 @@ reason and the migration.
 
 ### Changed
 
+- `pgproxy` serves TLS on its event loop. Every `*tls.Conn` the proxy makes,
+  to a client or to PostgreSQL, sits on a transport that is handed from the
+  login to the loop, and a worker drives it directly. Before, each TLS
+  connection was bridged through a socket pair by two goroutines: with both
+  legs encrypted one client cost 161 µs of CPU a query, now 46, and at 3,000
+  TLS clients the proxy holds 71 MiB instead of 319.
+- `pooling.Core` hands out the most recently released idle connection first.
+  A checkout used to start at a random shard, so under light load every query
+  met a server process that had been asleep, and no connection idled long
+  enough for `MaxConnIdleTime` to retire it. One client through pgproxy after
+  a burst: 102 µs at the median before, 85 now, as before the burst.
+
 - `pgproxy.Proxy.Reload` resizes a route's pool in place when only
   `Pool.MaxConns` changed and the new size is within `Pool.MaxConnsLimit`.
   Before, it replaced the pool, so connected clients stayed on the old size and
