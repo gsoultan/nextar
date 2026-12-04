@@ -16,6 +16,10 @@ import (
 type backendDriver struct {
 	upstream *upstream
 
+	// hosts is the route's servers when it has several or a Target, shared
+	// by every driver of the route; nil dials upstream alone.
+	hosts *hostSet
+
 	// user and keys are set on a ClientLogin pool: every connection signs in as
 	// user with the keys of that user's latest login.
 	user string
@@ -63,7 +67,7 @@ func (d *backendDriver) Replicate(ctx context.Context, mode, name string) (*back
 }
 
 func (d *backendDriver) dial(ctx context.Context, extra ...[2]string) (*backend, error) {
-	established, err := d.target().connect(ctx, extra...)
+	established, server, err := d.connect(ctx, extra)
 	if err != nil {
 		return nil, err
 	}
@@ -82,6 +86,7 @@ func (d *backendDriver) dial(ctx context.Context, extra ...[2]string) (*backend,
 	}
 
 	b := &backend{
+		server:   server,
 		pid:      established.pid,
 		secret:   established.secret,
 		txStatus: txIdle,
@@ -97,12 +102,24 @@ func (d *backendDriver) dial(ctx context.Context, extra ...[2]string) (*backend,
 	return b, nil
 }
 
-// target is the server and the login to dial it with.
-func (d *backendDriver) target() *upstream {
-	if keys := d.keys.Load(); keys != nil {
-		return d.upstream.asClient(d.user, keys)
+// connect logs in to the route's server, or to the one of its servers its
+// Target picks, and says which it was.
+func (d *backendDriver) connect(ctx context.Context, extra [][2]string) (*login, *upstream, error) {
+	if d.hosts == nil {
+		server := d.as(d.upstream)
+		established, err := server.connect(ctx, extra...)
+		return established, server, err
 	}
-	return d.upstream
+	return d.hosts.connect(ctx, d.as, extra)
+}
+
+// as is server with the login to dial it with: a ClientLogin driver's
+// client and keys, or the route's own.
+func (d *backendDriver) as(server *upstream) *upstream {
+	if keys := d.keys.Load(); keys != nil {
+		return server.asClient(d.user, keys)
+	}
+	return server
 }
 
 // Close terminates a connection, asking politely first so the server records a
@@ -161,7 +178,10 @@ func (d *backendDriver) Recyclable(ctx context.Context, b *backend) bool {
 	return true
 }
 
-// cancel asks the server to cancel what a backend is running.
-func (d *backendDriver) cancel(ctx context.Context, pid uint32, secret []byte) error {
-	return d.upstream.cancel(ctx, pid, secret)
+// cancel asks the server a backend is on to cancel what it is running.
+func (d *backendDriver) cancel(ctx context.Context, server *upstream, pid uint32, secret []byte) error {
+	if server == nil {
+		server = d.upstream
+	}
+	return server.cancel(ctx, pid, secret)
 }

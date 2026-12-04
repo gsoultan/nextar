@@ -786,6 +786,46 @@ routes. A route whose only change is its size keeps its pool and moves the
 ceiling in place, up to `Pool.MaxConnsLimit`. Listeners, TLS and client limits
 are fixed for a proxy's life, and a reload that changes them is refused.
 
+### Primaries, replicas and failover
+
+A `Route` may name more than one server. `Route.Hosts` lists the others, as
+`host:port`, signed in to with the `Upstream`'s user, password, database,
+settings and TLS mode (each checked against its own name under `verify-full`).
+`Route.Target` chooses among them for every new connection:
+
+- `pgproxy.TargetPrimary` goes to the server that accepts writes. After a
+  failover, the next connection finds the promoted server by itself; nothing is
+  reconfigured. A route of one server with this target refuses to pool a server
+  that has become a standby.
+- `pgproxy.TargetStandby` spreads connections over the replicas in turn, and
+  falls back to the primary when none answers, so reads keep working.
+- `pgproxy.TargetAny`, the default, is the first server that answers, in order.
+
+Two routes over the same servers give an application a write name and a read
+name on one port:
+
+```go
+Routes: []pgproxy.Route{
+	{Database: "shop", Upstream: "postgres://app:…@db1:5432/shop", Hosts: []string{"db2:5432"},
+		Target: pgproxy.TargetPrimary},
+	{Database: "shop_ro", Upstream: "postgres://app:…@db1:5432/shop", Hosts: []string{"db2:5432"},
+		Target: pgproxy.TargetStandby},
+}
+```
+
+The kind of server is read from `in_hot_standby`, which PostgreSQL 14 and later
+send at login at no cost; an older server is asked `pg_is_in_recovery()` once
+per connection. What the proxy learns is remembered: a primary dial tries the
+known primary first, and a server whose dial failed is tried last for three
+seconds, so a dead server does not cost every connection a connect timeout. Only
+dials choose. A connection stays on its server until it fails or reaches
+`MaxConnLifetime`, which is also what moves connections back onto a replica that
+has returned. Reads are not split from writes by reading the SQL: a `SELECT`
+may write through a function, and a lagging replica would hide what a client
+has just written. The application picks the name. `RouteStats` reports each
+server under `Hosts`: its address, its role at the last login, and whether it
+is down.
+
 ### Session pinning
 
 Transaction mode hands a client a server connection for one transaction, so

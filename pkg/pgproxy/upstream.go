@@ -234,3 +234,20 @@ func sortedKeys(values url.Values) []string {
 	slices.Sort(names)
 	return names
 }
+
+// at is the same login to another server: the database, user, settings and
+// TLS mode of u, at address. The TLS configuration is copied with the new
+// name, so verify-full checks each server's certificate against its own name.
+func (u *upstream) at(address string) (*upstream, error) {
+	name, port, err := splitHostPort(address)
+	if err != nil {
+		return nil, fmt.Errorf("pgproxy: %w", err)
+	}
+	c := *u
+	c.host, c.network, c.address = name, "tcp", net.JoinHostPort(name, strconv.Itoa(port))
+	if u.tls != nil {
+		c.tls = u.tls.Clone()
+		c.tls.ServerName = name
+	}
+	return &c, nil
+}

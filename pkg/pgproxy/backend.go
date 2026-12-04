@@ -22,6 +22,10 @@ import (
 type backend struct {
 	sock sock
 
+	// server is the one the connection was made to, which a cancellation
+	// must go to: on a route with several, any other would ignore the key.
+	server *upstream
+
 	// pid and secret are the server's own cancellation key for this connection.
 	// A client's CancelRequest arrives on a separate connection carrying the
 	// proxy's key, and has to be translated into these before the server will

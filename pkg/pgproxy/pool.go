@@ -51,6 +51,10 @@ type pool struct {
 	// pins is the sessions holding a connection between transactions for
 	// the session state on it, and the Pinning they are held under.
 	pins pins
+
+	// hosts is the route's servers when it has several or a Target; a
+	// ClientLogin route's per-user pools share their route's.
+	hosts *hostSet
 }
 
 // newPool parses the route's upstream and opens its engine. Nothing is dialed.
@@ -58,10 +62,15 @@ func newPool(p *Proxy, route Route) (*pool, error) {
 	if route.ClientLogin {
 		// Parsed now all the same, so a bad connection string stops the
 		// proxy from starting rather than failing the first login.
-		if _, err := parseTarget(route.Upstream); err != nil {
+		upstream, err := parseTarget(route.Upstream)
+		if err != nil {
 			return nil, err
 		}
-		pl := &pool{proxy: p, route: route, database: route.Database, user: route.User, clients: make(map[string]*pool)}
+		hosts, err := newHostSet(route, upstream)
+		if err != nil {
+			return nil, err
+		}
+		pl := &pool{proxy: p, route: route, database: route.Database, user: route.User, clients: make(map[string]*pool), hosts: hosts}
 		pl.pins.setPolicy(route.pinning())
 		return pl, nil
 	}
@@ -69,7 +78,11 @@ func newPool(p *Proxy, route Route) (*pool, error) {
 	if err != nil {
 		return nil, err
 	}
-	return openPool(p, route, &backendDriver{upstream: upstream})
+	hosts, err := newHostSet(route, upstream)
+	if err != nil {
+		return nil, err
+	}
+	return openPool(p, route, &backendDriver{upstream: upstream, hosts: hosts})
 }
 
 // openPool opens the engine for a route's connections.
@@ -79,7 +92,7 @@ func openPool(p *Proxy, route Route, driver *backendDriver) (*pool, error) {
 	if err != nil {
 		return nil, err
 	}
-	pl := &pool{proxy: p, route: route, database: route.Database, user: route.User, core: core, driver: driver}
+	pl := &pool{proxy: p, route: route, database: route.Database, user: route.User, core: core, driver: driver, hosts: driver.hosts}
 	pl.pins.setPolicy(route.pinning())
 	return pl, nil
 }
@@ -110,7 +123,7 @@ func (pl *pool) forClient(user string, keys *scramKeys) (client *pool, retired b
 	if err != nil {
 		return nil, false
 	}
-	driver := &backendDriver{upstream: upstream, user: user}
+	driver := &backendDriver{upstream: upstream, user: user, hosts: pl.hosts}
 	driver.keys.Store(keys)
 	route := pl.route
 	route.User = user
@@ -321,10 +334,10 @@ func (pl *pool) dial() {
 
 // sendCancel asks the server to cancel whatever the backend with this key is
 // running.
-func (pl *pool) sendCancel(pid uint32, secret []byte) {
+func (pl *pool) sendCancel(server *upstream, pid uint32, secret []byte) {
 	ctx, done := context.WithTimeout(pl.proxy.ctx, cancelTimeout)
 	defer done()
-	_ = pl.driver.cancel(ctx, pid, secret)
+	_ = pl.driver.cancel(ctx, server, pid, secret)
 }
 
 // parameters reports the server settings replayed to clients during startup.

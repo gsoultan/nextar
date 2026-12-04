@@ -35,6 +35,14 @@ reason and the migration.
 
 ### Added
 
+- `pgproxy.Route.Hosts` and `Route.Target`: a route of several servers, a
+  primary and its replicas. `TargetPrimary` sends each new connection to the
+  server not in recovery, so a failover is followed with no change to the
+  route; `TargetStandby` spreads connections over the replicas and falls back
+  to the primary when none answers. The role is read from `in_hot_standby`
+  (PostgreSQL 14+) or asked once per connection on older servers; a server
+  whose dial failed is tried last for three seconds. `RouteStats` gains
+  `Hosts` (`HostStat`). A cancellation goes to the server the backend is on.
 - `pgproxy.Pinning` (`Config.Pinning`, `Route.Pinning`): session pinning in a
   transaction-mode pool. A statement that leaves session state (a session
   advisory lock, `LISTEN`, `SET`, `set_config`, a temporary table, a cursor

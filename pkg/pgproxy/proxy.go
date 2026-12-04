@@ -756,6 +756,9 @@ func (p *Proxy) RouteStats() []RouteStat {
 	for i, pl := range pools {
 		out[i] = RouteStat{Database: pl.database, User: pl.user, Stat: pl.core.Stat(), Waiting: int(pl.waiters.count.Load()),
 			Pinned: int(pl.pins.count.Load()), MaxPinned: int(pl.pinLimit()), PinsRefused: pl.pins.refused.Load()}
+		if pl.hosts != nil {
+			out[i].Hosts = pl.hosts.stats()
+		}
 	}
 	return out
 }
