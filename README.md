@@ -736,29 +736,30 @@ property:
 60 client connections across 12 applications ran on at most 4 PostgreSQL backends
 ```
 
-Measured against PgBouncer 1.22.0 — both in transaction mode, both pooling 16
-server connections, same PostgreSQL over loopback, 4 vCPUs shared with the
-database and the load generator, median of three interleaved passes:
+Measured against PgBouncer 1.22.0, PgCat 1.3.0 and Odyssey 1.5.3. All four run in
+transaction mode, pool 16 server connections and track prepared statements,
+against the same PostgreSQL 16 over loopback. The 4 vCPUs are shared with the
+database and the load generator. Each number is the median of three interleaved
+passes of 40,000 queries; `examples/gpoolproxy/bench/run.sh` reproduces it.
 
-| clients | PgBouncer q/s | gpoolproxy q/s | PgBouncer CPU/query | gpoolproxy CPU/query |
-| ---: | ---: | ---: | ---: | ---: |
-| 1 | 8,791 | 7,883 | 40.8 µs | 46.0 µs |
-| 8 | 37,790 | 35,918 | 22.5 µs | 21.2 µs |
-| 32 | 46,047 | 44,193 | 19.2 µs | 20.0 µs |
-| 128 | 42,188 | **44,440** | 23.0 µs | **20.8 µs** |
-| 1024 | 34,452 | **44,236** | 26.8 µs | **22.5 µs** |
-| 3000 | 27,301 | **42,152** | 32.8 µs | **25.8 µs** |
+| clients | PgBouncer q/s | PgCat q/s | Odyssey q/s | gpoolproxy q/s | gpoolproxy p99 vs best other |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 8,478 | 7,782 | 7,339 | **10,395** | 216 µs vs 249 |
+| 32 | 30,666 | 35,509 | 23,166 | **41,233** | 1.6 ms vs 2.3 |
+| 1024 | 25,743 | 35,252 | 18,911 | **48,005** | 31 ms vs 53 |
+| 3000 | 27,487 | 35,369 | 18,343 | **45,964** | 76 ms vs 163 |
+| 3000, TLS both legs | 19,805 | 31,229 | 13,090 | **37,547** | 98 ms vs 197 |
 
-With 3,000 clients querying, PgBouncer is 21.6 MiB resident and gpoolproxy 24 to
-29; an idle client costs 1.9 KiB in one and 2.2 KiB in the other. PgBouncer is
-the lighter process when nearly empty (3.6 MiB against 7.4, most of it the Go
-binary's own text) and a little cheaper at one client. From eight clients the
-two cost the same CPU per query, because gpoolproxy keeps a single worker awake
-until one is not enough, and past a hundred it is cheaper and faster, because
-then it can use a second core. Both spend most of their CPU in the same six
-socket calls per query, which is why neither is several times cheaper than the
-other. See `examples/gpoolproxy/README.md` for the method, the design, and the
-caveats; the tests and benchmarks live with the code in `pkg/pgproxy`.
+gpoolproxy has the highest throughput, the lowest p50 and p99, and the lowest CPU
+per query (21 to 46 µs, against 31 to 81 for the others) at every client count from
+1 to 3,000, in the clear and with TLS. It also uses less memory than PgCat and
+Odyssey at every count. PgBouncer is lighter in the clear, by up to 2 MiB (27.8
+against 29.9 MiB at 3,000 clients). With TLS gpoolproxy is the lighter one from 32
+clients up, and at 3,000 it holds 71 MiB against PgBouncer's 187. TLS runs on the event loop, so it costs what the cipher costs. Most of the CPU
+goes to the same handful of socket calls per query in every pooler, which is why
+none is several times cheaper than another. See `examples/gpoolproxy/README.md`
+for the full tables, the method, the design and the caveats; the tests and
+benchmarks live with the code in `pkg/pgproxy`.
 
 ### Several databases on one port
 
