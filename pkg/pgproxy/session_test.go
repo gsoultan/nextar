@@ -309,9 +309,8 @@ func TestProxyRelaysCopyIn(t *testing.T) {
 	}
 }
 
-// A TLS client cannot be served as a bare descriptor: what is readable on its
-// socket is ciphertext. It is bridged to one instead, and this is the only test
-// that goes through the bridge.
+// What is readable on a TLS client's socket is ciphertext, so the loop reads
+// it through the client's *tls.Conn rather than as bytes to relay.
 func TestProxyServesTLSClients(t *testing.T) {
 	certificate, key := selfSigned(t)
 	url := startProxyWith(t, func(config *Config) {
@@ -321,7 +320,7 @@ func TestProxyServesTLSClients(t *testing.T) {
 	conn := connect(t, strings.Replace(url, "sslmode=disable", "sslmode=require", 1))
 
 	if !conn.login.encrypted {
-		t.Fatal("the client connection is not TLS, so this did not test the bridge")
+		t.Fatal("the client connection is not TLS, so this did not test it")
 	}
 
 	// Small, then large enough to need several records each way.

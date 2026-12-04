@@ -56,8 +56,31 @@ A session that misses `Core.TryAcquire` joins a FIFO queue; the releasing worker
 hands the backend to the head and serves it inline. `Acquire` is called only off
 the loop (`Proxy.grow`), because it may block or dial.
 
-TLS clients are bridged through a socketpair by two goroutines, since
-`crypto/tls` needs a `net.Conn`. They cost what the old design cost per client.
+TLS runs on the event loop too (`handoff.go`). The proxy layers every
+`*tls.Conn` it makes, client or server side, over a `handoff`: a `net.Conn` that
+passes calls to the real connection during the handshake and login, and after
+the takeover makes non-blocking system calls on the descriptor. The worker then
+calls `tls.Read`/`tls.Write` itself. Two facts make that sound:
+
+- **crypto/tls keeps a partial record and stays usable after an error whose
+  `Temporary()` is true.** `errWouldBlock` is one. Any other error is sticky.
+- **A write error is always sticky,** so `handoff.Write` never fails for want of
+  room: ciphertext the kernel refuses waits in `pending`, and `sock.backlogged`
+  counts it like `sock.out`, which keeps backpressure and `atBoundary` honest.
+
+`tls.Read` returns one record at a time, so a read that returns data does not
+prove the socket drained; `handoff.drained` (set by a short or EAGAIN read,
+cleared by the next readiness event) answers the follow-up read without a
+system call. A TLS socket starts out readable, because crypto/tls may hold a
+record read past the login that no event will announce. Off-loop round trips on
+a pooled backend (ROLLBACK, DISCARD ALL) go through the same `*tls.Conn`
+(`backend.roundTrip`, `handoff.blocking`); writing them to the descriptor would
+be plaintext inside a TLS stream. `bridge` remains only for a connection the
+proxy did not set up itself.
+
+This replaced a socketpair bridge with two goroutines per TLS connection: 161
+µs of CPU a query against 46 at one client with both legs encrypted, and two
+stacks and two 32 KiB copy buffers per connection.
 
 Linux epoll is the tested path. kqueue compiles and has never been run. No
 Windows poller.
@@ -102,10 +125,10 @@ Deliberately not read: pgpass, service files, PG* env, keyword/value strings,
 multi-host. Do not add them back casually; each is a credential source the
 operator did not write down.
 
-**A TLS upstream costs double.** An encrypted server connection cannot be a bare
-descriptor, so it is bridged by goroutines: 112 µs/query against 47 at one
-client. `sslmode` defaults to `prefer`, which encrypts if the server offers.
-On the database host use the Unix socket or `sslmode=disable`.
+**A TLS upstream costs what the cipher costs, no more.** Since TLS moved onto
+the event loop, an encrypted server connection is served like a plain one.
+`sslmode` defaults to `prefer`, which encrypts if the server offers. On the
+database host the Unix socket is still the cheapest path.
 
 `ParameterStatus` values replayed to clients are captured from a real backend on
 first connect. Inventing them is a lie the proxy cannot keep consistent.

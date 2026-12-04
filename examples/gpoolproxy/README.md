@@ -78,11 +78,12 @@ server asks for. Three things are stricter or narrower than libpq, on purpose:
 SCRAM is verified in both directions: a server that cannot prove it knew the
 password's verifier is refused, even if it says the login succeeded.
 
-**On the database's own host, use the socket or `sslmode=disable`.** `prefer`
-encrypts whenever the server offers to, and an encrypted server connection
-cannot be a bare descriptor on the event loop: it goes through a goroutine
-bridge. Measured against a server with `ssl = on`, that took one client from
-47 µs of CPU a query to 112.
+**TLS to the server is cheap.** `prefer` encrypts whenever the server offers
+to, and an encrypted connection is served on the event loop like a plain one:
+the worker drives its `*tls.Conn` directly. With both legs encrypted, one
+client costs about 46 µs of CPU a query, the same as in the clear on this
+host. (It used to go through a goroutine bridge and cost 161.) On the
+database's own host the Unix socket is still the cheapest path.
 
 Clients then connect to the proxy instead of the database:
 
@@ -118,9 +119,13 @@ not a buffer.
   that finds no idle backend (`pooling.Core.TryAcquire`) joins a FIFO queue
   instead of parking a goroutine. At a transaction boundary the releasing worker
   hands the backend to the head of that queue and serves it on the spot.
-- **TLS clients are the exception.** `crypto/tls` wants a `net.Conn`, so a TLS
-  client is bridged to the event loop through a socketpair by two goroutines. It
-  works and is tested, and it costs what the old design cost per client.
+- **TLS is served on the loop too.** `crypto/tls` wants a `net.Conn`, so every
+  TLS connection the proxy makes sits on a `handoff`: the real connection during
+  the handshake and login, then non-blocking system calls on the descriptor. A
+  worker calls `Read` and `Write` on the `*tls.Conn` itself, and crypto/tls keeps
+  a half-read record across an error that says it is temporary. Ciphertext the
+  kernel will not take yet waits in the handoff and counts as backlog, so
+  backpressure works as it does in the clear. No goroutine, no socket pair.
 
 **Platforms.** Linux (epoll) is what is tested and measured. The kqueue poller
 for macOS and the BSDs compiles and passes `go vet` but has never been run. There
@@ -402,7 +407,8 @@ The dedicated connection is not counted in the pool's statistics.
 | `sock.go` | a non-blocking descriptor and whatever it could not write yet |
 | `poller_linux.go`, `poller_kqueue.go` | readiness notification |
 | `waiters.go` | sessions queued for a backend, first come first served |
-| `takeover.go` | turning a `net.Conn` into a raw descriptor, and the TLS bridge |
+| `takeover.go` | turning a `net.Conn` into a raw descriptor |
+| `handoff.go` | the transport under a TLS connection, handed from the login to the event loop |
 | `protocol.go` | wire-protocol constants and message classification |
 | `statements.go` | prepared statement tracking and replay across backends |
 | `driver.go` | `pooling.Driver` — dial, judge, clean up |

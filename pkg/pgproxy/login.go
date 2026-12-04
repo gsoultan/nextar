@@ -138,7 +138,9 @@ func (l *login) negotiateTLS(ctx context.Context) error {
 
 	switch answer[0] {
 	case 'S':
-		secured := tls.Client(l.conn, config)
+		// Over a handoff, so the event loop can drive the connection itself
+		// once the login is over.
+		secured := tls.Client(newHandoff(l.conn), config)
 		if err := secured.HandshakeContext(ctx); err != nil {
 			return err
 		}

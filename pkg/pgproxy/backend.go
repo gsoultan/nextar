@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -117,10 +118,7 @@ func (b *backend) rollback(ctx context.Context) error {
 	if err := b.setBlocking(time.Until(deadline)); err != nil {
 		return err
 	}
-	if err := writeAll(b.sock.fd, simpleQuery("ROLLBACK")); err != nil {
-		return err
-	}
-	if err := b.drainToReady(); err != nil {
+	if err := b.roundTrip(simpleQuery("ROLLBACK")); err != nil {
 		return err
 	}
 	return b.setNonblocking()
@@ -137,10 +135,7 @@ func (b *backend) discard(ctx context.Context) error {
 	if err := b.setBlocking(time.Until(deadline)); err != nil {
 		return err
 	}
-	if err := writeAll(b.sock.fd, simpleQuery("DISCARD ALL")); err != nil {
-		return err
-	}
-	if err := b.drainToReady(); err != nil {
+	if err := b.roundTrip(simpleQuery("DISCARD ALL")); err != nil {
 		return err
 	}
 	if b.prepared != nil {
@@ -148,6 +143,20 @@ func (b *backend) discard(ctx context.Context) error {
 	}
 	b.tainted.Store(false)
 	return b.setNonblocking()
+}
+
+// roundTrip sends a query and reads to its ReadyForQuery, on a socket in
+// blocking mode. Over TLS both directions go through the connection's own
+// *tls.Conn, since what crosses the descriptor is ciphertext.
+func (b *backend) roundTrip(query []byte) error {
+	var stream io.ReadWriter = fdStream(b.sock.fd)
+	if b.sock.tls != nil {
+		stream = b.sock.tls
+	}
+	if _, err := stream.Write(query); err != nil {
+		return err
+	}
+	return b.drainToReady(stream)
 }
 
 // setBlocking switches the socket to blocking mode with a timeout on each read
@@ -158,6 +167,9 @@ func (b *backend) setBlocking(timeout time.Duration) error {
 	}
 	limit := syscall.NsecToTimeval(timeout.Nanoseconds())
 
+	if b.sock.wire != nil {
+		b.sock.wire.blocking = true
+	}
 	if err := syscall.SetNonblock(b.sock.fd, false); err != nil {
 		return err
 	}
@@ -178,26 +190,30 @@ func (b *backend) setNonblocking() error {
 	if err := syscall.SetsockoptTimeval(b.sock.fd, syscall.SOL_SOCKET, syscall.SO_SNDTIMEO, &none); err != nil {
 		return err
 	}
+	if b.sock.wire != nil {
+		b.sock.wire.blocking = false
+		b.sock.wire.drained = false
+	}
 	return syscall.SetNonblock(b.sock.fd, true)
 }
 
 // drainToReady discards server messages until the next ReadyForQuery, recording
 // the transaction status it carries. The socket must be in blocking mode.
-func (b *backend) drainToReady() error {
+func (b *backend) drainToReady(stream io.Reader) error {
 	var buf [512]byte
 	var header [headerSize]byte
 	held, skip := 0, 0
 
 	for {
-		n, err := syscall.Read(b.sock.fd, buf[:])
+		n, err := stream.Read(buf[:])
 		switch {
-		case err == syscall.EINTR:
-			continue
+		case err == io.EOF:
+			return errors.New("pgproxy: server closed the connection during rollback")
 		case err != nil:
 			// A timeout surfaces here as EAGAIN.
 			return err
 		case n == 0:
-			return errors.New("pgproxy: server closed the connection during rollback")
+			continue
 		}
 
 		for data := buf[:n]; len(data) > 0; {
@@ -224,7 +240,7 @@ func (b *backend) drainToReady() error {
 			}
 
 			// The status byte may be the first of the next read.
-			status, err := firstByte(b.sock.fd, data)
+			status, err := firstByte(stream, data)
 			if err != nil {
 				return err
 			}
@@ -239,39 +255,19 @@ func (b *backend) drainToReady() error {
 
 // firstByte returns the first byte of data, reading one from a blocking socket
 // if data is empty.
-func firstByte(fd int, data []byte) (byte, error) {
+func firstByte(stream io.Reader, data []byte) (byte, error) {
 	if len(data) > 0 {
 		return data[0], nil
 	}
 
 	var one [1]byte
-	for {
-		n, err := syscall.Read(fd, one[:])
-		switch {
-		case err == syscall.EINTR:
-			continue
-		case err != nil:
-			return 0, err
-		case n == 0:
+	if _, err := io.ReadFull(stream, one[:]); err != nil {
+		if err == io.EOF {
 			return 0, errors.New("pgproxy: server closed the connection during rollback")
 		}
-		return one[0], nil
+		return 0, err
 	}
-}
-
-// writeAll writes a whole message to a blocking socket.
-func writeAll(fd int, message []byte) error {
-	for len(message) > 0 {
-		n, err := syscall.Write(fd, message)
-		switch {
-		case err == syscall.EINTR:
-			continue
-		case err != nil:
-			return err
-		}
-		message = message[n:]
-	}
-	return nil
+	return one[0], nil
 }
 
 // simpleQuery builds a Query message. Encoded by hand for the same reason as
