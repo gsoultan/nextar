@@ -17,4 +17,7 @@ type RouteStat struct {
 	Pinned      int
 	MaxPinned   int
 	PinsRefused int64
+	// Hosts is each of the route's servers and what the proxy last learnt
+	// about it, for a route with Hosts or a Target; nil otherwise.
+	Hosts []HostStat
 }

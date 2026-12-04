@@ -928,11 +928,11 @@ func (s *session) cancel() {
 	if s.closed || s.backend == nil {
 		return
 	}
-	pid, secret := s.backend.pid, s.backend.secret
+	server, pid, secret := s.backend.server, s.backend.pid, s.backend.secret
 
 	s.cancels++
 	s.proxy.background(func() {
-		s.pool.sendCancel(pid, secret)
+		s.pool.sendCancel(server, pid, secret)
 		// If the workers have gone they took the session with them, and there
 		// is nothing left to unpin.
 		s.proxy.post(func(w *worker) { w.serve(s, s.cancelled) })

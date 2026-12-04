@@ -5,6 +5,7 @@ package pgproxy
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/gsoultan/nextar/pkg/pooling"
 )
@@ -50,6 +51,19 @@ type Route struct {
 	// per user: the server may see that many backends for every role in use.
 	ClientLogin bool
 
+	// Hosts are further servers for the route, as host:port, besides
+	// Upstream's: a primary's replicas, or the servers it may fail over to.
+	// Each is signed in to with Upstream's user, password, database, settings
+	// and TLS mode; Upstream's own host is the first server. Target chooses
+	// among them for each new connection.
+	Hosts []string
+
+	// Target is which of the route's servers a new connection goes to:
+	// TargetAny (the default), TargetPrimary or TargetStandby. It applies to
+	// a route of one server too: TargetPrimary then refuses to pool a server
+	// that has become a standby.
+	Target string
+
 	// Pool configures this route's pool. MaxConns is per route.
 	Pool pooling.Config
 
@@ -89,6 +103,9 @@ func (r Route) validate() error {
 			return err
 		}
 	}
+	if err := validateHosts(r); err != nil {
+		return err
+	}
 	return r.Pool.Validate()
 }
 
@@ -96,7 +113,7 @@ func (r Route) validate() error {
 // pinning, which a running pool takes on as it is.
 func (r Route) sameServer(o Route) bool {
 	return r.Database == o.Database && r.User == o.User && r.Upstream == o.Upstream &&
-		r.ClientLogin == o.ClientLogin && r.Pool == o.Pool
+		r.ClientLogin == o.ClientLogin && r.Pool == o.Pool && r.Target == o.Target && slices.Equal(r.Hosts, o.Hosts)
 }
 
 // pinning is the route's pinning, or none for a route made by hand.
