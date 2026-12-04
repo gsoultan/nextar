@@ -584,7 +584,7 @@ func (p *Proxy) adopt(conn net.Conn, key cancelKey, early []byte, pinned *backen
 		return errClosing
 	}
 
-	fd, err := takeOver(conn)
+	fd, link, err := takeOver(conn)
 	if err != nil {
 		return err
 	}
@@ -602,6 +602,7 @@ func (p *Proxy) adopt(conn net.Conn, key cancelKey, early []byte, pinned *backen
 		s.always = rule.String()
 	}
 	s.client.fd = fd
+	s.client.secure(link)
 	s.client.owner.Store(s)
 	if len(early) > 0 {
 		s.client.in = append([]byte(nil), early...)
@@ -654,8 +655,9 @@ func (p *Proxy) adopt(conn net.Conn, key cancelKey, early []byte, pinned *backen
 	}
 
 	// What the client sent early is already out of the kernel, so no event will
-	// ever announce it.
-	if len(early) > 0 {
+	// ever announce it. Over TLS the same holds for any record crypto/tls read
+	// past the end of the startup.
+	if len(early) > 0 || link != nil {
 		p.post(func(w *worker) { w.serve(s, s.advance) })
 	}
 	return nil
@@ -734,7 +736,7 @@ func (p *Proxy) cancel(pid uint32, secret string) {
 
 // upgrade wraps a client connection in TLS.
 func (p *Proxy) upgrade(conn net.Conn) *tls.Conn {
-	return tls.Server(conn, p.tls)
+	return tls.Server(newHandoff(conn), p.tls)
 }
 
 // Stat reports the pools behind the proxy, every route's added together: real
@@ -852,6 +854,8 @@ func clientTLS(config Config) (*tls.Config, error) {
 	return &tls.Config{
 		Certificates: []tls.Certificate{certificate},
 		MinVersion:   tls.VersionTLS12,
+		// Full-size records: see upstream.encrypt.
+		DynamicRecordSizingDisabled: true,
 	}, nil
 }
 

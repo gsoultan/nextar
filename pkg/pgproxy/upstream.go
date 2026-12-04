@@ -145,7 +145,10 @@ func (u *upstream) encrypt(query url.Values) error {
 		return nil
 	}
 
-	config := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: u.host}
+	// Full-size records from the first byte: dynamic sizing starts small to
+	// help a browser render early, and for a proxy it only means more records,
+	// and more writes, per message.
+	config := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: u.host, DynamicRecordSizingDisabled: true}
 	rootFile := query.Get("sslrootcert")
 
 	switch {

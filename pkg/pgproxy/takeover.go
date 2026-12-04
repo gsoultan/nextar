@@ -3,6 +3,7 @@
 package pgproxy
 
 import (
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -17,15 +18,34 @@ import (
 // the socket out of the Go runtime's own poller. Left there, every packet would
 // wake the runtime as well as the loop, for a connection no goroutine is reading.
 //
-// Anything else — a TLS connection, in practice — cannot be served as a
-// descriptor, because what is readable on the socket is ciphertext. It is
-// bridged instead.
-func takeOver(conn net.Conn) (int, error) {
-	raw, ok := conn.(syscall.Conn)
-	if !ok || !isPlainSocket(conn) {
-		return bridge(conn)
+// A TLS connection this package layered over a handoff is taken over the same
+// way underneath, and returned for the loop to drive: what is readable on the
+// descriptor is ciphertext, and the *tls.Conn turns it into messages. Any other
+// connection is bridged.
+func takeOver(conn net.Conn) (int, *tls.Conn, error) {
+	if link, wire, ok := secured(conn); ok {
+		fd, err := detach(wire.Conn)
+		if err != nil {
+			return -1, nil, err
+		}
+		wire.fd = fd
+		return fd, link, nil
 	}
+	if !isPlainSocket(conn) {
+		fd, err := bridge(conn)
+		return fd, nil, err
+	}
+	fd, err := detach(conn)
+	return fd, nil, err
+}
 
+// detach duplicates a plain socket's descriptor, closes the connection, and
+// makes the duplicate non-blocking.
+func detach(conn net.Conn) (int, error) {
+	raw, ok := conn.(syscall.Conn)
+	if !ok {
+		return -1, errNotASocket
+	}
 	control, err := raw.SyscallConn()
 	if err != nil {
 		return -1, err
@@ -53,6 +73,9 @@ func takeOver(conn net.Conn) (int, error) {
 	return fd, nil
 }
 
+// errNotASocket reports a connection with no descriptor under it.
+var errNotASocket = errors.New("pgproxy: connection has no socket to take over")
+
 func isPlainSocket(conn net.Conn) bool {
 	switch conn.(type) {
 	case *net.TCPConn, *net.UnixConn:
@@ -65,9 +88,9 @@ func isPlainSocket(conn net.Conn) bool {
 // can: one end of a socket pair, with two goroutines copying between the other
 // end and the real connection.
 //
-// This is the old cost — two goroutines and their buffers — paid only by the
-// connections that need it. TLS is terminated in user space, so there is no
-// descriptor on which its plaintext is ever readable.
+// This is the old cost — two goroutines and their buffers — paid only by a
+// connection the proxy did not set up itself. Its own TLS goes through
+// handoff instead.
 func bridge(conn net.Conn) (int, error) {
 	pair, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
 	if err != nil {
