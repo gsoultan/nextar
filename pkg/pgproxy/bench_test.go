@@ -6,21 +6,25 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
-// Comparative benchmarks against a running PgBouncer and a running gpoolproxy.
+// Comparative benchmarks against running poolers: PgBouncer, PgCat, Odyssey and
+// gpoolproxy. examples/gpoolproxy/bench/run.sh starts all of them against one
+// PostgreSQL with matched settings and runs this.
 //
-// Both proxies must be pointed at the same PostgreSQL, with the same server-side
+// Every proxy must be pointed at the same PostgreSQL, with the same server-side
 // pool size, or the result measures capacity rather than overhead. That mistake
 // has already been made once in this repository: gpool looked 9% slower than
 // pgxpool purely because their pools were different sizes.
 //
-//	DATABASE_URL=…  PGBOUNCER_URL=…  PROXY_URL=…  go test -bench=Throughput -benchtime=20000x
+//	DATABASE_URL=…  PGBOUNCER_URL=…  PGCAT_URL=…  ODYSSEY_URL=…  PROXY_URL=…  go test -bench=Throughput -benchtime=20000x
 //
 // A target with no URL set is skipped, so a partial comparison still runs.
 var benchTargets = []struct {
@@ -30,7 +34,12 @@ var benchTargets = []struct {
 }{
 	{"direct", "DATABASE_URL", ""},
 	{"pgbouncer", "PGBOUNCER_URL", "PGBOUNCER_PID"},
+	{"pgcat", "PGCAT_URL", "PGCAT_PID"},
+	{"odyssey", "ODYSSEY_URL", "ODYSSEY_PID"},
 	{"gpoolproxy", "PROXY_URL", "PROXY_PID"},
+	// Another build of gpoolproxy, for measuring a change against what it
+	// replaces in the same interleaved run.
+	{"gpoolproxy-base", "PROXY_BASE_URL", "PROXY_BASE_PID"},
 }
 
 // clientCounts sweeps how many client goroutines are in flight at once.
@@ -73,7 +82,7 @@ func BenchmarkThroughput(b *testing.B) {
 	for _, clients := range clientCounts {
 		for _, target := range benchTargets {
 			url := os.Getenv(target.env)
-			if url == "" {
+			if url == "" || (target.name == "direct" && os.Getenv("GPOOL_BENCH_SKIP_DIRECT") != "") {
 				continue
 			}
 			b.Run(fmt.Sprintf("clients=%d/%s", clients, target.name), func(b *testing.B) {
@@ -111,17 +120,25 @@ func benchmarkTarget(b *testing.B, url string, clients int, proxy *process) {
 	remaining.Store(int64(b.N))
 	var failures atomic.Int64
 
+	// Each client records its own latencies into its own slice, so timing adds
+	// no shared write to the loop it measures.
+	latencies := make([][]time.Duration, len(conns))
+
 	before := proxy.sample()
 	b.ResetTimer()
 
 	var wg sync.WaitGroup
-	for _, conn := range conns {
+	for i, conn := range conns {
 		wg.Go(func() {
+			own := make([]time.Duration, 0, b.N/len(conns)+1)
+			defer func() { latencies[i] = own }()
 			for remaining.Add(-1) >= 0 {
+				start := time.Now()
 				if _, err := conn.value("SELECT $1::int", 1); err != nil {
 					failures.Add(1)
 					return
 				}
+				own = append(own, time.Since(start))
 			}
 		})
 	}
@@ -136,6 +153,7 @@ func benchmarkTarget(b *testing.B, url string, clients int, proxy *process) {
 	// ns/op is per query whatever the client count, so the scaling story is in
 	// queries per second rather than in the default column.
 	b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "queries/s")
+	reportLatency(b, latencies)
 
 	// The proxy's own cost, read from /proc while every client is still
 	// connected. Only available when the proxy runs on this host and its pid is
@@ -144,6 +162,25 @@ func benchmarkTarget(b *testing.B, url string, clients int, proxy *process) {
 		b.ReportMetric(float64((after.cpu-before.cpu).Nanoseconds())/1e3/float64(b.N), "proxy-cpu-µs/query")
 		b.ReportMetric(float64(after.rss)/(1<<20), "proxy-rss-MiB")
 	}
+}
+
+// reportLatency reports the median and the 99th percentile of every query's
+// round trip as the client saw it. Throughput hides a pooler that is fast on
+// average and makes one client in a hundred wait; the tail is what an
+// application's own timeouts meet.
+func reportLatency(b *testing.B, perClient [][]time.Duration) {
+	b.Helper()
+
+	all := slices.Concat(perClient...)
+	if len(all) == 0 {
+		return
+	}
+	slices.Sort(all)
+	at := func(fraction float64) float64 {
+		return float64(all[min(len(all)-1, int(fraction*float64(len(all))))].Nanoseconds()) / 1e3
+	}
+	b.ReportMetric(at(0.50), "p50-µs")
+	b.ReportMetric(at(0.99), "p99-µs")
 }
 
 // warm opens every client connection and runs one query on each, which leaves

@@ -78,11 +78,12 @@ server asks for. Three things are stricter or narrower than libpq, on purpose:
 SCRAM is verified in both directions: a server that cannot prove it knew the
 password's verifier is refused, even if it says the login succeeded.
 
-**On the database's own host, use the socket or `sslmode=disable`.** `prefer`
-encrypts whenever the server offers to, and an encrypted server connection
-cannot be a bare descriptor on the event loop: it goes through a goroutine
-bridge. Measured against a server with `ssl = on`, that took one client from
-47 µs of CPU a query to 112.
+**TLS to the server is cheap.** `prefer` encrypts whenever the server offers
+to, and an encrypted connection is served on the event loop like a plain one:
+the worker drives its `*tls.Conn` directly. With both legs encrypted, one
+client costs about 46 µs of CPU a query, the same as in the clear on this
+host. (It used to go through a goroutine bridge and cost 161.) On the
+database's own host the Unix socket is still the cheapest path.
 
 Clients then connect to the proxy instead of the database:
 
@@ -118,15 +119,123 @@ not a buffer.
   that finds no idle backend (`pooling.Core.TryAcquire`) joins a FIFO queue
   instead of parking a goroutine. At a transaction boundary the releasing worker
   hands the backend to the head of that queue and serves it on the spot.
-- **TLS clients are the exception.** `crypto/tls` wants a `net.Conn`, so a TLS
-  client is bridged to the event loop through a socketpair by two goroutines. It
-  works and is tested, and it costs what the old design cost per client.
+- **TLS is served on the loop too.** `crypto/tls` wants a `net.Conn`, so every
+  TLS connection the proxy makes sits on a `handoff`: the real connection during
+  the handshake and login, then non-blocking system calls on the descriptor. A
+  worker calls `Read` and `Write` on the `*tls.Conn` itself, and crypto/tls keeps
+  a half-read record across an error that says it is temporary. Ciphertext the
+  kernel will not take yet waits in the handoff and counts as backlog, so
+  backpressure works as it does in the clear. No goroutine, no socket pair.
 
 **Platforms.** Linux (epoll) is what is tested and measured. The kqueue poller
 for macOS and the BSDs compiles and passes `go vet` but has never been run. There
 is no Windows poller, so the example no longer builds there.
 
-## Measured against PgBouncer
+## Measured against PgBouncer, PgCat and Odyssey
+
+PgBouncer 1.22.0, PgCat 1.3.0 (built from source), Odyssey 1.5.3 and gpoolproxy
+run as processes on one host. All are in **transaction mode**, pool **16** server
+connections, accept 4,000 clients and track prepared statements (512, or PgCat's
+cache of 512). They share one PostgreSQL 16.15 over loopback. PgCat and Odyssey get
+one worker thread per vCPU, gpoolproxy `GOMAXPROCS` workers, and PgBouncer is
+single-threaded by design. Host: 4 vCPUs of a 2.1 GHz Xeon, **shared between
+PostgreSQL, the load generator and the pooler under test**. Each number is the
+median of three passes of 40,000 prepared `SELECT $1::int` queries, with the
+poolers interleaved at each concurrency. Resident memory is from the first pass,
+because a process keeps what it grew to and later passes would report the
+3,000-client peak in every row.
+
+```bash
+cd examples/gpoolproxy/bench
+PGBOUNCER_BIN=pgbouncer PGCAT_BIN=…/pgcat ODYSSEY_BIN=…/odyssey \
+  PGHOST=127.0.0.1 PGUSER=postgres PGPASSWORD=postgres \
+  TLS=0 PASSES=3 ./run.sh                      # TLS=1 encrypts both legs
+./summarize.py results-*.txt
+```
+
+**Plaintext**
+
+| clients | pooler | q/s | p50 µs | p99 µs | CPU µs/q | RSS MiB, 1st pass |
+| ---: | :--- | ---: | ---: | ---: | ---: | ---: |
+| 1 | pgbouncer | 8,478 | 110 | 249 | 53.0 | 10.0 |
+| 1 | pgcat | 7,782 | 116 | 303 | 51.2 | 14.2 |
+| 1 | odyssey | 7,339 | 129 | 294 | 63.0 | 39.3 |
+| 1 | **gpoolproxy** | 10,395 | 86 | 216 | 43.5 | 10.2 |
+| 8 | pgbouncer | 29,503 | 253 | 605 | 31.8 | 10.3 |
+| 8 | pgcat | 27,835 | 261 | 782 | 47.2 | 14.9 |
+| 8 | odyssey | 22,631 | 289 | 1,414 | 45.8 | 39.7 |
+| 8 | **gpoolproxy** | 35,313 | 213 | 515 | 22.5 | 10.9 |
+| 32 | pgbouncer | 30,666 | 979 | 2,704 | 30.8 | 10.6 |
+| 32 | pgcat | 35,509 | 832 | 2,289 | 38.5 | 16.5 |
+| 32 | odyssey | 23,166 | 1,191 | 4,534 | 44.0 | 40.6 |
+| 32 | **gpoolproxy** | 41,233 | 733 | 1,619 | 23.0 | 11.2 |
+| 128 | pgbouncer | 28,271 | 4,484 | 7,643 | 35.2 | 11.4 |
+| 128 | pgcat | 40,325 | 3,086 | 6,632 | 41.2 | 21.0 |
+| 128 | odyssey | 22,271 | 5,555 | 10,183 | 46.0 | 42.8 |
+| 128 | **gpoolproxy** | 49,679 | 2,438 | 6,401 | 22.2 | 12.5 |
+| 1024 | pgbouncer | 25,743 | 37,339 | 53,068 | 36.8 | 18.6 |
+| 1024 | pgcat | 35,252 | 28,548 | 62,287 | 47.0 | 75.4 |
+| 1024 | odyssey | 18,911 | 53,641 | 66,430 | 51.8 | 63.1 |
+| 1024 | **gpoolproxy** | 48,005 | 20,393 | 30,942 | 23.0 | 20.2 |
+| 3000 | pgbouncer | 27,487 | 102,049 | 163,323 | 35.8 | 27.8 |
+| 3000 | pgcat | 35,369 | 84,131 | 173,659 | 49.0 | 193.5 |
+| 3000 | odyssey | 18,343 | 157,658 | 200,202 | 51.0 | 107.9 |
+| 3000 | **gpoolproxy** | 45,964 | 63,982 | 75,756 | 24.0 | 29.9 |
+
+**TLS on both legs** (client to pooler, pooler to PostgreSQL)
+
+| clients | pooler | q/s | p50 µs | p99 µs | CPU µs/q | RSS MiB, 1st pass |
+| ---: | :--- | ---: | ---: | ---: | ---: | ---: |
+| 1 | pgbouncer | 7,924 | 119 | 262 | 57.2 | 10.8 |
+| 1 | pgcat | 5,866 | 153 | 383 | 62.0 | 15.1 |
+| 1 | odyssey | 5,984 | 159 | 360 | 81.0 | 40.8 |
+| 1 | **gpoolproxy** | 9,368 | 102 | 236 | 46.2 | 11.0 |
+| 8 | pgbouncer | 24,482 | 305 | 860 | 38.5 | 11.2 |
+| 8 | pgcat | 24,191 | 291 | 930 | 51.2 | 16.3 |
+| 8 | odyssey | 17,831 | 362 | 1,681 | 61.8 | 41.7 |
+| 8 | **gpoolproxy** | 31,311 | 237 | 632 | 24.0 | 12.0 |
+| 32 | pgbouncer | 27,566 | 1,080 | 2,752 | 34.2 | 12.8 |
+| 32 | pgcat | 35,447 | 821 | 2,405 | 42.0 | 18.8 |
+| 32 | odyssey | 19,100 | 1,489 | 4,945 | 60.2 | 43.9 |
+| 32 | **gpoolproxy** | 42,887 | 694 | 1,976 | 21.5 | 12.2 |
+| 128 | pgbouncer | 22,803 | 5,646 | 7,726 | 42.2 | 18.9 |
+| 128 | pgcat | 32,924 | 3,812 | 8,141 | 48.5 | 25.5 |
+| 128 | odyssey | 16,441 | 7,575 | 12,876 | 66.5 | 51.7 |
+| 128 | **gpoolproxy** | 38,914 | 2,965 | 7,670 | 26.2 | 14.6 |
+| 1024 | pgbouncer | 18,113 | 59,978 | 65,997 | 51.8 | 73.1 |
+| 1024 | pgcat | 30,499 | 33,476 | 69,786 | 55.0 | 92.8 |
+| 1024 | odyssey | 13,051 | 79,159 | 99,871 | 76.5 | 88.1 |
+| 1024 | **gpoolproxy** | 34,350 | 28,715 | 44,474 | 30.5 | 37.1 |
+| 3000 | pgbouncer | 19,805 | 141,013 | 197,450 | 48.5 | 187.0 |
+| 3000 | pgcat | 31,229 | 93,474 | 203,048 | 54.2 | 243.4 |
+| 3000 | odyssey | 13,090 | 225,181 | 255,329 | 77.0 | 165.8 |
+| 3000 | **gpoolproxy** | 37,547 | 78,791 | 98,157 | 28.2 | 71.4 |
+
+What the tables say, without rounding in anyone's favour:
+
+- **gpoolproxy is first on throughput, p50, p99 and CPU per query in every row**,
+  both in the clear and with TLS. The margin over PgCat, the strongest of the
+  others, is 34% at one client, 16% at 32, 36% at 1,024 and 30% at 3,000. Its p99 at
+  3,000 clients is under half of anyone else's: the FIFO queue serves waiting
+  clients in order, so no client is left waiting behind luckier ones.
+- **CPU per query is roughly half of PgCat's and Odyssey's** and two thirds of
+  PgBouncer's, from eight clients up. At one client the gap is smaller (43.5 µs
+  against 53 for PgBouncer) because the wake-up and the socket calls are most of
+  the work.
+- **Memory:** gpoolproxy is lighter than PgCat and Odyssey at every count.
+  PgBouncer is lighter than gpoolproxy by up to 2 MiB in the clear (27.8 against
+  29.9 MiB at 3,000 clients), and by under 1 MiB with TLS at one and eight
+  clients. From 32 TLS clients up it goes the other way: 71 MiB at 3,000 against
+  PgBouncer's 187, PgCat's 243 and Odyssey's 166.
+- **TLS now costs only the cipher.** Before TLS moved onto the event loop,
+  gpoolproxy was the slowest of the four with TLS: 3,944 q/s and 168 µs of CPU a
+  query at one client, and 319 MiB at 3,000 clients.
+- **Odyssey checks the server's certificate even in `require` mode**, so the
+  script gives it PostgreSQL's certificate as the CA (`SERVER_CA`).
+
+Anything under about 10% at one client is inside this host's run-to-run noise.
+
+## Earlier: measured against PgBouncer alone
 
 PgBouncer 1.22.0 and gpoolproxy as processes on one host, both in **transaction
 mode**, both pooling **16** server connections, both accepting 4,000 clients,
@@ -402,7 +511,8 @@ The dedicated connection is not counted in the pool's statistics.
 | `sock.go` | a non-blocking descriptor and whatever it could not write yet |
 | `poller_linux.go`, `poller_kqueue.go` | readiness notification |
 | `waiters.go` | sessions queued for a backend, first come first served |
-| `takeover.go` | turning a `net.Conn` into a raw descriptor, and the TLS bridge |
+| `takeover.go` | turning a `net.Conn` into a raw descriptor |
+| `handoff.go` | the transport under a TLS connection, handed from the login to the event loop |
 | `protocol.go` | wire-protocol constants and message classification |
 | `statements.go` | prepared statement tracking and replay across backends |
 | `driver.go` | `pooling.Driver` — dial, judge, clean up |

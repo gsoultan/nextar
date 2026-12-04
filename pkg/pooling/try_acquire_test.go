@@ -107,3 +107,43 @@ func TestTryAcquireAfterCloseMisses(t *testing.T) {
 		t.Fatal("TryAcquire() after Close = hit, want miss")
 	}
 }
+
+// A checkout used to start at a random shard, so with several connections
+// idle it took a random one: under light load every query landed on a server
+// process that had been asleep, and none stayed idle long enough for
+// MaxConnIdleTime to retire it. The most recently released connection is the
+// one to hand out, every time, for Acquire and TryAcquire alike.
+func TestCheckoutTakesTheMostRecentlyReleasedConnection(t *testing.T) {
+	const conns = 8
+	core, _ := newTestCore(t, Config{MaxConns: conns})
+
+	handles := make([]Handle[*fakeConn], conns)
+	for i := range handles {
+		handle, err := core.Acquire(t.Context())
+		if err != nil {
+			t.Fatalf("Acquire() = %v", err)
+		}
+		handles[i] = handle
+	}
+	for _, handle := range handles {
+		handle.Release()
+	}
+
+	for round := range 50 {
+		handle, ok := core.TryAcquire()
+		if !ok {
+			t.Fatal("TryAcquire() with idle connections = miss")
+		}
+		hottest := handle.Conn()
+		handle.Release()
+
+		next, err := core.Acquire(t.Context())
+		if err != nil {
+			t.Fatalf("Acquire() = %v", err)
+		}
+		if next.Conn() != hottest {
+			t.Fatalf("round %d: Acquire() = connection %d, want %d, the one just released", round, next.Conn().id, hottest.id)
+		}
+		next.Release()
+	}
+}

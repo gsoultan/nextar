@@ -56,8 +56,31 @@ A session that misses `Core.TryAcquire` joins a FIFO queue; the releasing worker
 hands the backend to the head and serves it inline. `Acquire` is called only off
 the loop (`Proxy.grow`), because it may block or dial.
 
-TLS clients are bridged through a socketpair by two goroutines, since
-`crypto/tls` needs a `net.Conn`. They cost what the old design cost per client.
+TLS runs on the event loop too (`handoff.go`). The proxy layers every
+`*tls.Conn` it makes, client or server side, over a `handoff`: a `net.Conn` that
+passes calls to the real connection during the handshake and login, and after
+the takeover makes non-blocking system calls on the descriptor. The worker then
+calls `tls.Read`/`tls.Write` itself. Two facts make that sound:
+
+- **crypto/tls keeps a partial record and stays usable after an error whose
+  `Temporary()` is true.** `errWouldBlock` is one. Any other error is sticky.
+- **A write error is always sticky,** so `handoff.Write` never fails for want of
+  room: ciphertext the kernel refuses waits in `pending`, and `sock.backlogged`
+  counts it like `sock.out`, which keeps backpressure and `atBoundary` honest.
+
+`tls.Read` returns one record at a time, so a read that returns data does not
+prove the socket drained; `handoff.drained` (set by a short or EAGAIN read,
+cleared by the next readiness event) answers the follow-up read without a
+system call. A TLS socket starts out readable, because crypto/tls may hold a
+record read past the login that no event will announce. Off-loop round trips on
+a pooled backend (ROLLBACK, DISCARD ALL) go through the same `*tls.Conn`
+(`backend.roundTrip`, `handoff.blocking`); writing them to the descriptor would
+be plaintext inside a TLS stream. `bridge` remains only for a connection the
+proxy did not set up itself.
+
+This replaced a socketpair bridge with two goroutines per TLS connection: 161
+µs of CPU a query against 46 at one client with both legs encrypted, and two
+stacks and two 32 KiB copy buffers per connection.
 
 Linux epoll is the tested path. kqueue compiles and has never been run. No
 Windows poller.
@@ -102,10 +125,10 @@ Deliberately not read: pgpass, service files, PG* env, keyword/value strings,
 multi-host. Do not add them back casually; each is a credential source the
 operator did not write down.
 
-**A TLS upstream costs double.** An encrypted server connection cannot be a bare
-descriptor, so it is bridged by goroutines: 112 µs/query against 47 at one
-client. `sslmode` defaults to `prefer`, which encrypts if the server offers.
-On the database host use the Unix socket or `sslmode=disable`.
+**A TLS upstream costs what the cipher costs, no more.** Since TLS moved onto
+the event loop, an encrypted server connection is served like a plain one.
+`sslmode` defaults to `prefer`, which encrypts if the server offers. On the
+database host the Unix socket is still the cheapest path.
 
 `ParameterStatus` values replayed to clients are captured from a real backend on
 first connect. Inventing them is a lie the proxy cannot keep consistent.
@@ -147,7 +170,20 @@ size rather than into a 4 KiB spare — waiting clients each holding a spare was
 the live heap is about a kilobyte per client and steady state allocates almost
 nothing, so the headroom was pure resident memory.
 
-## Measured against PgBouncer 1.22.0
+## Measured against PgBouncer, PgCat and Odyssey
+
+`examples/gpoolproxy/bench/run.sh` starts PgBouncer 1.22.0, PgCat 1.3.0, Odyssey
+1.5.3 and gpoolproxy against one PostgreSQL with matched settings (transaction
+mode, pool 16, prepared statements tracked), optionally TLS on both legs, and
+interleaves passes. On 4 shared vCPUs gpoolproxy is first on q/s, p50, p99 and CPU
+per query at 1 to 3,000 clients, plain and TLS; PgBouncer is up to 2 MiB lighter
+in the clear. Report RSS from the first pass only: a process keeps its peak, so
+later passes report the 3,000-client figure in every row. Odyssey verifies the
+server certificate even under `tls "require"`, so it needs `tls_ca_file`.
+PgBouncer refuses to run as root and needs `listen_backlog` raised, or 3,000
+simultaneous connects leave some unaccepted and the benchmark waits forever.
+
+## Measured against PgBouncer 1.22.0 (earlier, before TLS moved onto the loop)
 
 4 vCPUs shared by PostgreSQL 16, the generator and the proxy; transaction mode,
 pool 16 both sides; median of three interleaved passes. Queries per second,

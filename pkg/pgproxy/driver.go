@@ -79,7 +79,7 @@ func (d *backendDriver) dial(ctx context.Context, extra ...[2]string) (*backend,
 	// From here the connection is a descriptor. The login is over and what
 	// remains is moving bytes, which an event loop does without a goroutine
 	// parked on every socket.
-	fd, err := takeOver(established.conn)
+	fd, link, err := takeOver(established.conn)
 	if err != nil {
 		_ = established.conn.Close()
 		return nil, err
@@ -94,6 +94,7 @@ func (d *backendDriver) dial(ctx context.Context, extra ...[2]string) (*backend,
 	}
 	b.sock.fd = fd
 	b.sock.backend = b
+	b.sock.secure(link)
 
 	if !d.socks.put(&b.sock) {
 		_ = syscall.Close(fd)
@@ -130,7 +131,7 @@ func (d *backendDriver) as(server *upstream) *upstream {
 // is the answer either way — so this cannot block whoever is discarding it.
 func (d *backendDriver) Close(_ context.Context, b *backend) error {
 	if !b.broken.Load() {
-		_, _ = syscall.Write(b.sock.fd, terminate)
+		b.sock.say(terminate)
 	}
 
 	// Forgotten before it is closed, so the number cannot be reused while the

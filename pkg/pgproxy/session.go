@@ -142,13 +142,8 @@ func (s *session) holds(sk *sock) bool {
 
 // ready handles one readiness report for either of the session's sockets.
 func (s *session) ready(sk *sock, readable, writable, ended bool) {
-	if ended {
-		sk.ended = true
-	}
-	if readable {
-		sk.readable = true
-	}
-	if writable && sk.out != nil {
+	sk.wake(readable, ended)
+	if writable && sk.backlogged() {
 		s.drain(sk)
 	}
 	if !s.closed {
@@ -203,7 +198,7 @@ func (s *session) pumpClient() {
 		// The backend has not taken what it was last sent. Reading the client
 		// now would move that backlog from the kernel's memory into this
 		// process's, without limit.
-		if s.backend != nil && s.backend.sock.out != nil {
+		if s.backend != nil && s.backend.sock.backlogged() {
 			return
 		}
 
@@ -581,7 +576,7 @@ func (s *session) pumpBackend() {
 		// The client has not taken what it was last sent, so the backend is left
 		// unread and the server blocks on its own socket — which is the same
 		// backpressure a direct connection would apply.
-		if s.client.out != nil {
+		if s.client.backlogged() {
 			return
 		}
 		if turn >= fairShare {
@@ -747,7 +742,7 @@ func (s *session) feedBackend(source *backend, data []byte) []byte {
 // backend per transaction, not one per statement.
 func (s *session) atBoundary() bool {
 	return s.pending == 0 && !s.open && s.client.pass == 0 &&
-		s.backend.txStatus == txIdle && s.backend.sock.out == nil
+		s.backend.txStatus == txIdle && !s.backend.sock.backlogged()
 }
 
 // settle returns the backend to the pool if the session has reached a
