@@ -49,6 +49,25 @@ func (s *shard[C]) pop() *idleConn[C] {
 	return ic
 }
 
+// tryPop is pop for a caller that would rather look elsewhere than wait for
+// the shard's lock.
+func (s *shard[C]) tryPop() *idleConn[C] {
+	if s.count.Load() == 0 || !s.mu.TryLock() {
+		return nil
+	}
+	defer s.mu.Unlock()
+
+	last := len(s.conns) - 1
+	if last < 0 {
+		return nil
+	}
+	ic := s.conns[last]
+	s.conns[last] = nil
+	s.conns = s.conns[:last]
+	s.count.Store(int32(len(s.conns)))
+	return ic
+}
+
 // push returns a connection to the shard.
 func (s *shard[C]) push(ic *idleConn[C]) {
 	s.mu.Lock()
