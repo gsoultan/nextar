@@ -55,6 +55,9 @@ type pool struct {
 	// hosts is the route's servers when it has several or a Target; a
 	// ClientLogin route's per-user pools share their route's.
 	hosts *hostSet
+
+	// traffic is what this pool's sessions have been answered.
+	traffic tally
 }
 
 // newPool parses the route's upstream and opens its engine. Nothing is dialed.

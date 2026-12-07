@@ -17,6 +17,9 @@ type RouteStat struct {
 	Pinned      int
 	MaxPinned   int
 	PinsRefused int64
+	// Traffic is what this pool has relayed since it was made: a Reload
+	// that replaces the route starts it again from zero.
+	Traffic Traffic
 	// Hosts is each of the route's servers and what the proxy last learnt
 	// about it, for a route with Hosts or a Target; nil otherwise.
 	Hosts []HostStat

@@ -108,6 +108,11 @@ type Proxy struct {
 	wakeW       int
 	stopping    atomic.Bool
 
+	// traffic is what every session has been answered, whichever pool it
+	// was routed to: a pool a Reload retired takes its own counts with it,
+	// and these must not go backwards when it does.
+	traffic tally
+
 	// replicating counts the dedicated connections held by replication clients,
 	// which are outside the pool and so outside its accounting.
 	replicating atomic.Int32
@@ -757,7 +762,8 @@ func (p *Proxy) RouteStats() []RouteStat {
 	out := make([]RouteStat, len(pools))
 	for i, pl := range pools {
 		out[i] = RouteStat{Database: pl.database, User: pl.user, Stat: pl.core.Stat(), Waiting: int(pl.waiters.count.Load()),
-			Pinned: int(pl.pins.count.Load()), MaxPinned: int(pl.pinLimit()), PinsRefused: pl.pins.refused.Load()}
+			Pinned: int(pl.pins.count.Load()), MaxPinned: int(pl.pinLimit()), PinsRefused: pl.pins.refused.Load(),
+			Traffic: pl.traffic.read()}
 		if pl.hosts != nil {
 			out[i].Hosts = pl.hosts.stats()
 		}
@@ -773,6 +779,13 @@ func (p *Proxy) Pinned() []PinnedClient {
 		out = append(out, pl.pins.list()...)
 	}
 	return out
+}
+
+// Traffic reports the transactions and queries relayed since the proxy
+// started, across every route, including those a Reload has since replaced.
+// RouteStats has them route by route.
+func (p *Proxy) Traffic() Traffic {
+	return p.traffic.read()
 }
 
 // Clients reports how many client sessions are currently connected.

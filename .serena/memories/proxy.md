@@ -374,3 +374,13 @@ its backend. Conventions that must hold:
 - `pins.count` is lock-free so a client that never pins pays one load. The
   policy is an `atomic.Pointer`, swapped by `Reload` (`repin`, `resize`);
   `Route.sameServer` ignores Pinning so a policy change never replaces a pool.
+
+## Traffic counts
+
+`Proxy.Traffic` and `RouteStat.Traffic` count at each ReadyForQuery relayed
+in `feedBackend`: every one is a query (one per Query, Sync or FunctionCall),
+and one with status `I` is a transaction. Counted server-side so a statement the
+proxy refused itself is in neither. The proxy keeps its own tally beside each
+pool's, because a Reload that replaces a route retires its pool and would
+otherwise take its counts with it, and a rate read across that would go
+negative. Two atomic adds per answer; measured within noise.

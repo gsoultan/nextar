@@ -771,6 +771,9 @@ database and user first, then the database, then `pgproxy.AnyDatabase` (`"*"`) â
 and one asking for a database no route serves is refused with `3D000`, as
 PostgreSQL would. Each route keeps its own backends, so one saturated database
 cannot take another's. `Stat` sums every route; `RouteStats` reports each.
+`Traffic` counts the transactions and queries relayed, the figures PgBouncer
+calls `xact_count` and `query_count`: read it twice for a rate. Each
+`RouteStat` carries its own.
 `Upstream` alone still works as before: one route that serves every database
 name.
 
