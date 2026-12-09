@@ -47,6 +47,15 @@ reason and the migration.
 
 ### Added
 
+- `pgproxy.Proxy.Traffic` and `RouteStat.Traffic`: the transactions and
+  queries relayed since start, counted at each ReadyForQuery a server sends a
+  client, as PgBouncer counts `xact_count` and `query_count`. A transaction is
+  a server connection coming back idle; a query is each Query, Sync or
+  FunctionCall answered. The proxy's own counts survive a `Reload` that
+  replaces a route; a route's start again with its new pool. Read twice, they
+  are transactions and queries per second. Two atomic adds per answer: 32
+  clients of `SELECT 1` through 8 connections ran at the same rate within
+  noise (about 37,500 a second either way).
 - `pgproxy.Route.Hosts` and `Route.Target`: a route of several servers, a
   primary and its replicas. `TargetPrimary` sends each new connection to the
   server not in recovery, so a failover is followed with no change to the

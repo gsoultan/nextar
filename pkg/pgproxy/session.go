@@ -705,6 +705,8 @@ func (s *session) feedBackend(source *backend, data []byte) []byte {
 			}
 
 			source.txStatus = status
+			s.pool.traffic.answered(status)
+			s.pool.proxy.traffic.answered(status)
 			s.synced(source)
 			if s.pending > 0 {
 				s.pending--
